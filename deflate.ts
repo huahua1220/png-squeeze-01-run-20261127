@@ -600,7 +600,7 @@ export function deflateFromZlib(data: Uint8Array, z: Uint8Array, segBits: number
 }
 
 /** Emit a token stream (len,dist pairs; len 0 = literal, dist = byte) under the block-split machinery. */
-function emitParsed(data: Uint8Array, tok: Int32Array, count: number, segBits: number): Uint8Array {
+export function emitParsed(data: Uint8Array, tok: Int32Array, count: number, segBits: number): Uint8Array {
   const n = data.length;
   const nseg = Math.max(1, Math.ceil(n / (1 << segBits)));
   const startPos = new Uint32Array(count + 1);
@@ -789,11 +789,18 @@ function emitParsed(data: Uint8Array, tok: Int32Array, count: number, segBits: n
  * locally-seeded cost model. The union can only gain vs any single parse under that model, while
  * skipping match search entirely — much cheaper than deflate(). The first stream seeds the model.
  */
-export function deflateUnion(data: Uint8Array, streams: Uint8Array[], segBits: number = 12, refine = true, augment = false, extraToks?: { tok: Int32Array; count: number }[]): Uint8Array | null {
+export function deflateUnion(data: Uint8Array, streams: Uint8Array[], segBits: number = 12, refine = true, augment = false, extraToks?: { tok: Int32Array; count: number }[], seedStats?: { segLit: Uint32Array; segDist: Uint32Array; tok: Int32Array | null; count: number }): Uint8Array | null {
   const n = data.length;
   const toks: { tok: Int32Array; count: number }[] = [];
   let seedLit: Uint32Array | null = null;
   let seedDist: Uint32Array | null = null;
+  // A pre-tokenized stream (e.g. deflate()'s own final pass) supplies both the seed statistics and
+  // its edge set without paying the re-tokenization cost again.
+  if (seedStats !== undefined) {
+    seedLit = seedStats.segLit;
+    seedDist = seedStats.segDist;
+    if (seedStats.tok !== null) toks.push({ tok: seedStats.tok, count: seedStats.count });
+  }
   for (const z of streams) {
     const st = zlibSeedStats(z, n, true);
     if (st === null || st.tok === undefined || st.count === undefined) continue;
@@ -848,18 +855,9 @@ export function deflateUnion(data: Uint8Array, streams: Uint8Array[], segBits: n
         if (l === 0) pos += 1;
         else {
           const d = tok[t * 2 + 1];
-          let dup = false;
-          for (let k = eoff[pos]; k < cur[pos]; k++) {
-            if (elen[k] === l && edist[k] === d) {
-              dup = true;
-              break;
-            }
-          }
-          if (!dup) {
-            elen[cur[pos]] = l;
-            edist[cur[pos]] = d;
-            cur[pos]++;
-          }
+          elen[cur[pos]] = l;
+          edist[cur[pos]] = d;
+          cur[pos]++;
           if (augment) {
             const lo = Math.max(3, l - AUG);
             for (let ll = l - 1; ll >= lo; ll--) {
@@ -880,7 +878,6 @@ export function deflateUnion(data: Uint8Array, streams: Uint8Array[], segBits: n
         }
       }
     }
-    eend.set(cur.subarray(0, n + 1));
   }
   toks.length = 0; // release the token arrays before the DP/emit allocations (1 GB sandbox)
 
@@ -905,6 +902,37 @@ export function deflateUnion(data: Uint8Array, streams: Uint8Array[], segBits: n
     }
   };
   setCosts(seedLit, seedDist);
+
+  // Edge compaction: at a given position a (len,dist) edge's cost is the length term plus the dist
+  // term, so among same-length edges only the cheapest dist can ever win the DP — the rest are
+  // dominated and dropped. Done in place (writes never pass reads) and replaces an O(k²) dedup.
+  {
+    const lStamp = new Int32Array(259).fill(-1);
+    const lSlot = new Int32Array(259);
+    const lCost = new Float64Array(259);
+    for (let i = 0; i <= n; i++) {
+      let w = eoff[i];
+      const db = (i >> SEG_BITS) * 30;
+      for (let k = eoff[i]; k < eoff[i + 1]; k++) {
+        const l = elen[k];
+        const d = edist[k];
+        const ds = DSYM[d];
+        const c = segDistCost[db + ds] + DEXTRA[ds];
+        if (lStamp[l] !== i) {
+          lStamp[l] = i;
+          lSlot[l] = w;
+          lCost[l] = c;
+          elen[w] = l;
+          edist[w] = d;
+          w++;
+        } else if (c < lCost[l]) {
+          lCost[l] = c;
+          edist[lSlot[l]] = d;
+        }
+      }
+      eend[i] = w;
+    }
+  }
 
   const cost = new Float64Array(n + 1);
   const choiceLen = new Uint16Array(n + 1);
@@ -1155,7 +1183,7 @@ function entropyCost(litFreq: Uint32Array, distFreq: Uint32Array, litN: number, 
  * Compress `data` into a zlib stream. `iterations` DP passes refine the Huffman cost model;
  * the final token stream is block-split at SEG-byte granularity and each block gets its own trees.
  */
-export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean; greedyFirst?: boolean; seedZlib?: Uint8Array; unionExtra?: Uint8Array[]; unionToksExtra?: { tok: Int32Array; count: number }[]; shallowFirst?: boolean; forceUnion?: boolean } = {}): Uint8Array {
+export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean; greedyFirst?: boolean; seedZlib?: Uint8Array; unionExtra?: Uint8Array[]; unionToksExtra?: { tok: Int32Array; count: number }[]; shallowFirst?: boolean; forceUnion?: boolean; tokOut?: { segLit: Uint32Array | null; segDist: Uint32Array | null; tok: Int32Array | null; count: number } } = {}): Uint8Array {
   const n = data.length;
   const iterations = opts.iterations ?? 3;
   const maxChain = opts.maxChain ?? 2048;
@@ -1284,25 +1312,44 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
         const l = tk[t * 2];
         if (l === 0) p += 1;
         else {
-          const d = tk[t * 2 + 1];
-          let dup = false;
-          for (let k = uoff[p]; k < cur[p]; k++) {
-            if (ulen![k] === l && udist![k] === d) {
-              dup = true;
-              break;
-            }
-          }
-          if (!dup) {
-            ulen[cur[p]] = l;
-            udist[cur[p]] = d;
-            cur[p]++;
-          }
+          ulen[cur[p]] = l;
+          udist[cur[p]] = tk[t * 2 + 1];
+          cur[p]++;
           p += l;
         }
       }
     }
-    uend = cur.slice(0, n + 1);
+    uend = uoff.slice(1); // no dedup: every slot filled exactly; copy so compaction can't corrupt uoff
     unionToks.length = 0; // release stream tokens before the DP/emit allocations (1 GB sandbox)
+  };
+  // In-place per-(position, len) -> cheapest-dist compaction, evaluated under the CURRENT cost
+  // model (called right before the union pass so it matches the table the DP will use).
+  const compactUnion = (): void => {
+    const lStamp = new Int32Array(259).fill(-1);
+    const lSlot = new Int32Array(259);
+    const lCost = new Float64Array(259);
+    for (let i = 0; i <= n; i++) {
+      let w = uoff![i];
+      const db = (i >> SEG_BITS) * 30;
+      for (let k = uoff![i]; k < uend![i]; k++) {
+        const l = ulen![k];
+        const d = udist![k];
+        const ds = DSYM[d];
+        const c = segDistCost[db + ds] + DEXTRA[ds];
+        if (lStamp[l] !== i) {
+          lStamp[l] = i;
+          lSlot[l] = w;
+          lCost[l] = c;
+          ulen![w] = l;
+          udist![w] = d;
+          w++;
+        } else if (c < lCost[l]) {
+          lCost[l] = c;
+          udist![lSlot[l]] = d;
+        }
+      }
+      uend![i] = w;
+    }
   };
   for (let it = 0; it < iterations; it++) {
     if (it === 0 && greedyFirst) greedyParse(data, head, prev, hashOf, maxChain, res);
@@ -1311,14 +1358,17 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
       // parse is nearly as good a seed and much faster. shallowFirst forces it even when a zlib
       // seed exists — the shallow parse still contributes its own edges to the union.
       parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, 64, nice, skipMin, 4, res);
-    } else if (it === 1 && uoff !== null) unionParse(data, segLitCost, segLenCost, segDistCost, uoff, uend!, ulen!, udist!, res);
+    } else if (it === 1 && uoff !== null) {
+      compactUnion();
+      unionParse(data, segLitCost, segLenCost, segDistCost, uoff, uend!, ulen!, udist!, res);
+    }
     else parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, maxChain, nice, skipMin, coverChain, res);
     count = 0;
     let i = n;
     while (i > 0) {
       const l = res.choiceLen[i];
       tok[count * 2] = l;
-      tok[count * 2 + 1] = res.choiceDist[i];
+      tok[count * 2 + 1] = l === 0 ? data[i - 1] : res.choiceDist[i];
       count++;
       i -= l === 0 ? 1 : l;
     }
@@ -1413,6 +1463,12 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
         }
       }
     }
+  }
+  if (opts.tokOut !== undefined) {
+    opts.tokOut.segLit = segLit.slice();
+    opts.tokOut.segDist = segDist.slice();
+    opts.tokOut.tok = tok.slice(0, count * 2);
+    opts.tokOut.count = count;
   }
   // Greedy merge pass on the chosen boundaries: ideal-entropy splitting can over-split because real
   // Huffman lengths round up; merge any adjacent pair whose true emitted cost shrinks.
