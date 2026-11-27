@@ -128,9 +128,9 @@ function paletteForm(rgba: Uint8Array, colours: Colour[], order: string): { plte
 
 /** Filter strategy lists per form kind. */
 export const FILTERS = {
-  palette: [0, 'brute'],
+  palette: [0],
   paletteByLuminance: [0],
-  channels: [0, 4, 'pairs', 'brute'],
+  channels: [0, 'pairs', 'brute'],
 } as const;
 
 /** The candidate forms for an image. */

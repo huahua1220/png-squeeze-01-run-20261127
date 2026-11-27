@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { constants, deflateSync } from 'node:zlib';
 import { decodePng, ihdrOf, pngOf } from './png.ts';
 import { filtered, formsOf } from './screen.ts';
-import { deflate as deflateOpt, deflateFromZlib } from './deflate.ts';
+import { deflate as deflateOpt, deflateUnion } from './deflate.ts';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -17,6 +17,18 @@ const SCREEN_OPT = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATE
 const FINAL_OPTS: { level: number; memLevel: number; strategy: number }[] = [
   { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
   { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
+];
+// Extra tokenization basins for the union pass: each zlib level/strategy splits the data
+// differently, and union-of-parses picks the best of all of them. Cheap levels first.
+const UNION_OPTS: { level: number; memLevel: number; strategy?: number }[] = [
+  { level: 8, memLevel: 9 },
+  { level: 7, memLevel: 9 },
+  { level: 5, memLevel: 8 },
+  { level: 4, memLevel: 8 },
+  { level: 3, memLevel: 8 },
+  { level: 1, memLevel: 8 },
+  { level: 5, memLevel: 8, strategy: constants.Z_FILTERED },
+  { level: 9, memLevel: 9, strategy: constants.Z_RLE },
 ];
 // Deterministic work caps (never wall-clock). The custom deflate pass only pays off when zlib-9
 // left real room: on this data that's exactly when the zlib output is NOT already tiny relative
@@ -39,6 +51,7 @@ interface Candidate {
   trns: Uint8Array | null;
   raw: Uint8Array;
   weight: number;
+  z6: Uint8Array;
 }
 
 /** The smallest PNG we can make of this image. Falls back to the input bytes on any surprise. */
@@ -56,7 +69,7 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
       spare = null;
       const z = deflateSync(raw, SCREEN_OPT);
       screenBudget.left -= size;
-      cands.push({ colourType: form.colourType, plte: form.plte, trns: form.trns, raw, weight: z.length + chunks });
+      cands.push({ colourType: form.colourType, plte: form.plte, trns: form.trns, raw, weight: z.length + chunks, z6: new Uint8Array(z) });
     }
   }
   cands.sort((a, b) => a.weight - b.weight);
@@ -68,38 +81,57 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
   // Only the screen's best candidate gets zlib-9 (the runner-up never produced the final answer
   // in measurement, and the screen ranking — not a second zlib pass — is what filters pay for).
   const top = cands[0];
-  let topZ9 = Infinity;
-  let seedIdat: Uint8Array | null = null;
-  for (const opt of FINAL_OPTS) {
-    const idat = new Uint8Array(deflateSync(top.raw, opt));
+  const raw = top.raw;
+  // zlib-9 DEFAULT first: its size sets the compression ratio that routes the instance below.
+  const z9d = new Uint8Array(deflateSync(raw, FINAL_OPTS[0]));
+  consider(top, z9d);
+  const ratio = raw.length / z9d.length;
+  // The FILTERED variant only matters as the optimal-parse seed on low-ratio inputs; on high-ratio
+  // ones its own candidate never wins and its union contribution is measured at only ~200 B — skip it.
+  const gated =
+    (ratio < DEFLATE_RATIO_GATE ||
+      (raw.length <= DEFLATE_SMALL_RAW && (ratio < DEFLATE_SMALL_LO || ratio > DEFLATE_SMALL_HI))) &&
+    raw.length <= 6 << 20; // a single huge low-ratio raw would eat the whole time budget
+  let seedIdat = z9d;
+  let topZ9 = z9d.length;
+  const unionStreams: Uint8Array[] = [z9d, top.z6];
+  if (gated) {
+    const idat = new Uint8Array(deflateSync(raw, FINAL_OPTS[1]));
     if (idat.length < topZ9) {
       topZ9 = idat.length;
       seedIdat = idat;
     }
+    unionStreams.push(idat);
     consider(top, idat);
   }
-  // Custom optimal-parse deflate: where zlib left real room (ratio gate), plus small raws outside
-  // the measured losing band. The zlib-9 stream seeds the cost model (better basin, less work).
-  const raw = top.raw;
-  const ratio = raw.length / topZ9;
-  // High-ratio inputs are where zlib's parse is already near-optimal — but its block structure
-  // is not: re-emitting its own tokens under our block-split DP + merge wins cheaply there.
-  if (ratio >= DEFLATE_RATIO_GATE && raw.length <= 6 << 20) {
+  // Extra parse basins only pay where the union DP actually consumes them (same rule as deflate()'s
+  // wantUnion gate): high-ratio inputs, where zlib's own parses are competitive tokenizations.
+  if (raw.length / topZ9 >= 12 && raw.length <= 6 << 20) {
+    for (const opt of UNION_OPTS) unionStreams.push(new Uint8Array(deflateSync(raw, opt)));
+  }
+  // High-ratio inputs are where zlib's parses are already near-optimal — but its block structure
+  // is not. Union-of-parses DP: take the match edges zlib tried across its z6/z9 streams, re-run the
+  // shortest path under a locally-seeded cost model, then emit with our block split + merge.
+  if (!gated && ratio >= DEFLATE_RATIO_GATE && raw.length <= 6 << 20) {
     try {
-      const re = deflateFromZlib(raw, seedIdat!, 12);
+      const re = deflateUnion(raw, unionStreams, 12, false);
       if (re !== null) consider(top, re);
     } catch {
       // same rule as the custom encoder: a defect must not lose the zlib answer
     }
   }
-  const gated =
-    (ratio < DEFLATE_RATIO_GATE ||
-      (raw.length <= DEFLATE_SMALL_RAW && (ratio < DEFLATE_SMALL_LO || ratio > DEFLATE_SMALL_HI))) &&
-    raw.length <= 6 << 20; // a single huge low-ratio raw would eat the whole time budget
+  // Custom optimal-parse deflate: where zlib left real room (ratio gate), plus small raws outside
+  // the measured losing band. The zlib-9 stream seeds the cost model (better basin, less work).
   if (gated && raw.length <= deflateBudget.left) {
     deflateBudget.left -= raw.length;
     try {
-      consider(top, deflateOpt(raw, { iterations: ratio < 10 ? 3 : 2, maxChain: 512, coverChain: 128, seedZlib: seedIdat! }));
+      consider(top, deflateOpt(raw, {
+        iterations: ratio < 10 ? 3 : 2,
+        maxChain: 512,
+        coverChain: 128,
+        seedZlib: seedIdat,
+        unionExtra: unionStreams.filter((s) => s !== seedIdat),
+      }));
     } catch {
       // any defect in the custom encoder must not lose the zlib answer
     }

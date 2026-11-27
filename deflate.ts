@@ -269,6 +269,47 @@ export function parse(
   }
 }
 
+/** Same shortest-path DP as parse() but over a fixed CSR edge set (union of earlier tokenizations)
+ *  instead of fresh match search — much cheaper, and admits zlib's edges the search can miss. */
+export function unionParse(
+  data: Uint8Array,
+  segLitCost: Float64Array,
+  segLenCost: Float64Array,
+  segDistCost: Float64Array,
+  eoff: Uint32Array,
+  elen: Uint16Array,
+  edist: Uint16Array,
+  res: ParseResult,
+): void {
+  const n = data.length;
+  const dist = res.dist;
+  const choiceLen = res.choiceLen;
+  const choiceDist = res.choiceDist;
+  dist.fill(Infinity);
+  dist[0] = 0;
+  for (let i = 0; i < n; i++) {
+    const base = dist[i];
+    const lc = base + segLitCost[(i >> SEG_BITS) * 256 + data[i]];
+    if (lc < dist[i + 1]) {
+      dist[i + 1] = lc;
+      choiceLen[i + 1] = 0;
+      choiceDist[i + 1] = 0;
+    }
+    const lenBase = (i >> SEG_BITS) * 259;
+    const distBase = (i >> SEG_BITS) * 30;
+    for (let k = eoff[i]; k < eoff[i + 1]; k++) {
+      const l = elen[k];
+      const ds = DSYM[edist[k]];
+      const c = base + segLenCost[lenBase + l] + segDistCost[distBase + ds] + DEXTRA[ds];
+      if (c < dist[i + l]) {
+        dist[i + l] = c;
+        choiceLen[i + l] = l;
+        choiceDist[i + l] = edist[k];
+      }
+    }
+  }
+}
+
 /** Greedy longest-match tokenization written into `res` (used to seed the cost model from a different basin). */
 export function greedyParse(
   data: Uint8Array,
@@ -467,11 +508,15 @@ export function zlibSeedStats(z: Uint8Array, n: number, wantToks = false): { seg
  */
 export function deflateFromZlib(data: Uint8Array, z: Uint8Array, segBits: number = SEG_BITS): Uint8Array | null {
   const n = data.length;
-  const nseg = Math.max(1, Math.ceil(n / (1 << segBits)));
   const st = zlibSeedStats(z, n, true);
   if (st === null || st.tok === undefined || st.count === undefined) return null;
-  const tok = st.tok;
-  const count = st.count;
+  return emitParsed(data, st.tok, st.count, segBits);
+}
+
+/** Emit a token stream (len,dist pairs; len 0 = literal, dist = byte) under the block-split machinery. */
+function emitParsed(data: Uint8Array, tok: Int32Array, count: number, segBits: number): Uint8Array {
+  const n = data.length;
+  const nseg = Math.max(1, Math.ceil(n / (1 << segBits)));
   const startPos = new Uint32Array(count + 1);
   const segTokEnd = new Uint32Array(nseg + 1);
   const preLit = new Uint32Array((nseg + 1) * 286);
@@ -591,6 +636,7 @@ export function deflateFromZlib(data: Uint8Array, z: Uint8Array, segBits: number
   const nf2 = new Uint32Array(286);
   const df2 = new Uint32Array(30);
   const bw = new BitWriter();
+  const segBytes = (a: number, b: number): number => startPos[segTokEnd[b]] - startPos[segTokEnd[a]];
   for (let j = 0; j < items.length; j++) {
     const a = items[j].a;
     const b = items[j].b;
@@ -610,8 +656,24 @@ export function deflateFromZlib(data: Uint8Array, z: Uint8Array, segBits: number
       dyn += df2[s] * dl[s];
       fix += df2[s] * 5;
     }
-    const useDyn = dyn <= fix;
+    // Incompressible spans are cheapest verbatim: BTYPE 00, byte-align, LEN+NLEN, raw copy.
+    const stored = 40 + segBytes(a, b) * 8;
     bw.put(j === items.length - 1 ? 1 : 0, 1);
+    if (stored < dyn && stored < fix) {
+      bw.put(0, 2);
+      while (bw.bits !== 0) {
+        bw.out.push(bw.cur & 0xff);
+        bw.cur >>>= 8;
+        bw.bits -= 8;
+      }
+      const i0 = startPos[segTokEnd[a]];
+      const i1 = startPos[segTokEnd[b]];
+      const len = i1 - i0;
+      bw.out.push(len & 0xff, (len >> 8) & 0xff, ~len & 0xff, (~len >> 8) & 0xff);
+      for (let i = i0; i < i1; i++) bw.out.push(data[i]);
+      continue;
+    }
+    const useDyn = dyn <= fix;
     bw.put(useDyn ? 2 : 1, 2);
     emitBlock(bw, data, tok, startPos, segTokEnd[a], segTokEnd[b], useDyn ? bl : FIXL, useDyn ? dl : FIXD, useDyn);
   }
@@ -633,6 +695,188 @@ export function deflateFromZlib(data: Uint8Array, z: Uint8Array, segBits: number
   }
   new DataView(out.buffer).setUint32(2 + def.length, ((b1 << 16) | a1) >>> 0);
   return out;
+}
+
+/**
+ * Union-of-parses DP: tokenize several deflate streams of the same data, take the union of their
+ * (len,dist) match edges plus a literal at every position, and re-run the shortest-path DP under a
+ * locally-seeded cost model. The union can only gain vs any single parse under that model, while
+ * skipping match search entirely — much cheaper than deflate(). The first stream seeds the model.
+ */
+export function deflateUnion(data: Uint8Array, streams: Uint8Array[], segBits: number = 12, refine = true, augment = false): Uint8Array | null {
+  const n = data.length;
+  const toks: { tok: Int32Array; count: number }[] = [];
+  let seedLit: Uint32Array | null = null;
+  let seedDist: Uint32Array | null = null;
+  for (const z of streams) {
+    const st = zlibSeedStats(z, n, true);
+    if (st === null || st.tok === undefined || st.count === undefined) continue;
+    if (seedLit === null) {
+      seedLit = st.segLit;
+      seedDist = st.segDist;
+    }
+    toks.push({ tok: st.tok, count: st.count });
+  }
+  if (toks.length === 0 || seedLit === null || seedDist === null) return null;
+  if (toks.length === 1) return emitParsed(data, toks[0].tok, toks[0].count, segBits);
+
+  // CSR edge lists: position -> (len,dist) matches seen in any stream. With `augment`, each token
+  // also contributes shorter prefixes (always valid) and a forward extension scan (cheap byte test),
+  // so the DP can shorten/lengthen zlib's match choices where the cost model disagrees.
+  const AUG = 5; // number of extra length variants below l, plus extension scan to +AUG
+  const cnt = new Uint32Array(n + 1);
+  let total = 0;
+  for (const { tok, count } of toks) {
+    let pos = 0;
+    for (let t = 0; t < count; t++) {
+      const l = tok[t * 2];
+      if (l === 0) pos += 1;
+      else {
+        const d = tok[t * 2 + 1];
+        let add = 1;
+        if (augment) {
+          add = 1 + Math.min(AUG, l - 3); // l-3 .. l variants
+          let m = l;
+          const lim = Math.min(n - pos, 258);
+          while (m < lim && data[pos - d + m] === data[pos + m]) m++;
+          add += Math.min(AUG, m - l);
+        }
+        cnt[pos] += add;
+        total += add;
+        pos += l;
+      }
+    }
+  }
+  const eoff = new Uint32Array(n + 2);
+  for (let i = 0; i <= n; i++) eoff[i + 1] = eoff[i] + cnt[i];
+  const elen = new Uint16Array(total);
+  const edist = new Uint16Array(total);
+  {
+    const cur = Uint32Array.from(eoff);
+    for (const { tok, count } of toks) {
+      let pos = 0;
+      for (let t = 0; t < count; t++) {
+        const l = tok[t * 2];
+        if (l === 0) pos += 1;
+        else {
+          const d = tok[t * 2 + 1];
+          elen[cur[pos]] = l;
+          edist[cur[pos]] = d;
+          cur[pos]++;
+          if (augment) {
+            const lo = Math.max(3, l - AUG);
+            for (let ll = l - 1; ll >= lo; ll--) {
+              elen[cur[pos]] = ll;
+              edist[cur[pos]] = d;
+              cur[pos]++;
+            }
+            let m = l;
+            const lim = Math.min(n - pos, 258);
+            while (m < lim && data[pos - d + m] === data[pos + m]) m++;
+            for (let ll = l + 1; ll <= Math.min(m, l + AUG); ll++) {
+              elen[cur[pos]] = ll;
+              edist[cur[pos]] = d;
+              cur[pos]++;
+            }
+          }
+          pos += l;
+        }
+      }
+    }
+  }
+
+  const nseg = Math.max(1, Math.ceil(n / SEG));
+  const segLitCost = new Float64Array(nseg * 256);
+  const segLenCost = new Float64Array(nseg * 259);
+  const segDistCost = new Float64Array(nseg * 30);
+  const nf = new Uint32Array(286);
+  const df = new Uint32Array(30);
+  const setCosts = (segLit: Uint32Array, segDist: Uint32Array): void => {
+    for (let k = 0; k < nseg; k++) {
+      nf.set(segLit.subarray(k * 286, k * 286 + 286));
+      df.set(segDist.subarray(k * 30, k * 30 + 30));
+      nf[256]++;
+      if (nf[0] + nf[1] === 0) nf[0]++;
+      if (df[0] + df[1] === 0) df[0]++;
+      const ll = huffmanLengths(nf, 15);
+      const dl = huffmanLengths(df, 15);
+      for (let s = 0; s < 256; s++) segLitCost[k * 256 + s] = ll[s] || 9;
+      for (let l = 3; l <= 258; l++) segLenCost[k * 259 + l] = (ll[257 + LSYM[l]] || 9) + LEXTRA[LSYM[l]];
+      for (let s = 0; s < 30; s++) segDistCost[k * 30 + s] = dl[s] || 9;
+    }
+  };
+  setCosts(seedLit, seedDist);
+
+  const cost = new Float64Array(n + 1);
+  const choiceLen = new Uint16Array(n + 1);
+  const choiceDist = new Uint16Array(n + 1);
+  const tok = new Int32Array(2 * n + 4);
+  const dp = (): number => {
+    cost.fill(Infinity, 1);
+    cost[0] = 0;
+    for (let i = 0; i < n; i++) {
+      const base = cost[i];
+      const sb = (i >> SEG_BITS);
+      const lc = base + segLitCost[sb * 256 + data[i]];
+      if (lc < cost[i + 1]) {
+        cost[i + 1] = lc;
+        choiceLen[i + 1] = 0;
+      }
+      const lenBase = sb * 259;
+      const distBase = sb * 30;
+      for (let k = eoff[i]; k < eoff[i + 1]; k++) {
+        const l = elen[k];
+        const ds = DSYM[edist[k]];
+        const c = base + segLenCost[lenBase + l] + segDistCost[distBase + ds] + DEXTRA[ds];
+        if (c < cost[i + l]) {
+          cost[i + l] = c;
+          choiceLen[i + l] = l;
+          choiceDist[i + l] = edist[k];
+        }
+      }
+    }
+    let c2 = 0;
+    let i = n;
+    while (i > 0) {
+      const l = choiceLen[i];
+      tok[c2 * 2] = l;
+      tok[c2 * 2 + 1] = l === 0 ? data[i - 1] : choiceDist[i];
+      c2++;
+      i -= l === 0 ? 1 : l;
+    }
+    for (let a = 0, b = c2 - 1; a < b; a++, b--) {
+      const t0 = tok[a * 2];
+      const t1 = tok[a * 2 + 1];
+      tok[a * 2] = tok[b * 2];
+      tok[a * 2 + 1] = tok[b * 2 + 1];
+      tok[b * 2] = t0;
+      tok[b * 2 + 1] = t1;
+    }
+    return c2;
+  };
+
+  let count = dp();
+  if (refine) {
+    // One refinement pass: re-seed the model from the DP's own segment statistics.
+    const segLit = new Uint32Array(nseg * 286);
+    const segDist = new Uint32Array(nseg * 30);
+    let pos = 0;
+    for (let t = 0; t < count; t++) {
+      const l = tok[t * 2];
+      const s = Math.min(nseg - 1, pos >> SEG_BITS);
+      if (l === 0) {
+        segLit[s * 286 + data[pos]]++;
+        pos += 1;
+      } else {
+        segLit[s * 286 + 257 + LSYM[l]]++;
+        segDist[s * 30 + DSYM[tok[t * 2 + 1]]]++;
+        pos += l;
+      }
+    }
+    setCosts(segLit, segDist);
+    count = dp();
+  }
+  return emitParsed(data, tok, count, segBits);
 }
 
 /** Exact bit cost of a dynamic block's header for the given code lengths. */
@@ -812,7 +1056,7 @@ function entropyCost(litFreq: Uint32Array, distFreq: Uint32Array, litN: number, 
  * Compress `data` into a zlib stream. `iterations` DP passes refine the Huffman cost model;
  * the final token stream is block-split at SEG-byte granularity and each block gets its own trees.
  */
-export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean; greedyFirst?: boolean; seedZlib?: Uint8Array } = {}): Uint8Array {
+export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean; greedyFirst?: boolean; seedZlib?: Uint8Array; unionExtra?: Uint8Array[] } = {}): Uint8Array {
   const n = data.length;
   const iterations = opts.iterations ?? 3;
   const maxChain = opts.maxChain ?? 2048;
@@ -823,7 +1067,22 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
   const greedyFirst = opts.greedyFirst ?? false;
   // A zlib stream of this same data (e.g. the zlib-9 candidate): tokenize it and seed the cost
   // model from zlib's own parse instead of a shallow first pass — a better basin at less cost.
-  const seed = opts.seedZlib !== undefined ? zlibSeedStats(opts.seedZlib, n) : null;
+  // Iterations after the first re-run the DP on the union of the pass-1 tokens and the seed/extra
+  // streams' edges instead of a fresh match search: cheaper, and admits matches our search misses.
+  // The union pass only helps where zlib's own parse is a competitive basin (highly compressible
+  // data); at low ratios zlib's token choices are bad enough to pollute the edge set.
+  const wantUnion = iterations > 1 && (opts.seedZlib === undefined || n / opts.seedZlib.length >= 12);
+  const seed = opts.seedZlib !== undefined ? zlibSeedStats(opts.seedZlib, n, wantUnion) : null;
+  const unionToks: { tok: Int32Array; count: number }[] = [];
+  if (wantUnion) {
+    if (seed !== null && seed.tok !== undefined && seed.count !== undefined) unionToks.push({ tok: seed.tok, count: seed.count });
+    if (opts.unionExtra !== undefined) {
+      for (const z of opts.unionExtra) {
+        const st = zlibSeedStats(z, n, true);
+        if (st !== null && st.tok !== undefined && st.count !== undefined) unionToks.push({ tok: st.tok, count: st.count });
+      }
+    }
+  }
   // Small raws are cheap enough for the fine edge ladder; big ones take the coarse one.
   const lad = n <= 1 << 20 ? LAD_FINE : LAD_COARSE;
   QLENS = lad.qlens;
@@ -893,13 +1152,53 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
   let bounds: number[] = [0, nseg];
   let segLitLen: Uint8Array[] = []; // per-block lit/len code lengths, index into bounds-1
   let segDistLen: Uint8Array[] = [];
+  // Union edge set for passes after the first: own pass-1 tokens plus seed/extra stream tokens.
+  let uoff: Uint32Array | null = null;
+  let ulen: Uint16Array | null = null;
+  let udist: Uint16Array | null = null;
+  const buildUnion = (): void => {
+    const lists: { tok: Int32Array; count: number }[] = [{ tok, count }, ...unionToks];
+    const cnt2 = new Uint32Array(n + 1);
+    let total = 0;
+    for (const { tok: tk, count: tc } of lists) {
+      let p = 0;
+      for (let t = 0; t < tc; t++) {
+        const l = tk[t * 2];
+        if (l === 0) p += 1;
+        else {
+          cnt2[p]++;
+          total++;
+          p += l;
+        }
+      }
+    }
+    uoff = new Uint32Array(n + 2);
+    for (let k = 0; k <= n; k++) uoff[k + 1] = uoff[k] + cnt2[k];
+    ulen = new Uint16Array(total);
+    udist = new Uint16Array(total);
+    const cur = Uint32Array.from(uoff);
+    for (const { tok: tk, count: tc } of lists) {
+      let p = 0;
+      for (let t = 0; t < tc; t++) {
+        const l = tk[t * 2];
+        if (l === 0) p += 1;
+        else {
+          ulen[cur[p]] = l;
+          udist[cur[p]] = tk[t * 2 + 1];
+          cur[p]++;
+          p += l;
+        }
+      }
+    }
+  };
   for (let it = 0; it < iterations; it++) {
     if (it === 0 && greedyFirst) greedyParse(data, head, prev, hashOf, maxChain, res);
     else if (it === 0 && iterations > 1 && seed === null) {
       // The first pass only seeds the cost model with approximate statistics; a cheap shallow
       // parse is nearly as good a seed and much faster.
       parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, 64, nice, skipMin, 4, res);
-    } else parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, maxChain, nice, skipMin, coverChain, res);
+    } else if (it === 1 && uoff !== null) unionParse(data, segLitCost, segLenCost, segDistCost, uoff, ulen!, udist!, res);
+    else parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, maxChain, nice, skipMin, coverChain, res);
     count = 0;
     let i = n;
     while (i > 0) {
@@ -918,6 +1217,7 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
       tok[b * 2] = t0;
       tok[b * 2 + 1] = t1;
     }
+    if (it === 0 && wantUnion) buildUnion();
     segLit.fill(0);
     segDist.fill(0);
     let pos = 0;
