@@ -1,72 +1,62 @@
 # png-squeeze-01 — status
 
-Result: **725,345** on the practice instance (official `grade-local`, docker, twice, both
-byte-for-byte identical, no `wall_budget_over_half` flag). Run time ≈11–12 s of the 60 s budget.
-Server: the previous 720,822 build was GRADED (rank 332 of 2,677); this build should land ~749k+.
+Result: **733,372** on the practice instance (official `grade-local`, docker, twice, both
+byte-for-byte identical, no `wall_budget_over_half` flag). Run time ≈11.6 s of the 60 s budget.
 
-History: 727,418 @ ~33 s → timeout reject → 724,255 @ ~22 s → timeout reject →
-720,822 @ ~12 s → server GRADED → this build: +4,523 at same speed.
+History: 727,418 @33s → timeout → 724,255 @22s → timeout → 720,822 @12s → graded (rank 332)
+→ 725,345 @12s → this build: **+8,027 at the same speed**.
 
-## What changed this round
+## The winning idea this round: `deflateFromZlib`
 
-- **zlib-token cost-model seed** (`zlibSeedStats` in deflate.ts): the zlib-9 stream of the same
-  raw is tokenized (full deflate parser: stored/fixed/dynamic blocks) and its per-16KiB-segment
-  lit/len/dist frequencies seed the DP cost model. A strictly better basin than the shallow
-  seed parse — `iterations:2` now beats the old `iterations:3` (i006 164.6kB vs 167.8kB) while
-  being faster, and it makes deflateOpt win on 6/8 instances.
-- **Gate widened**: deflateOpt runs when ratio<35 (as before) OR raw≤1MiB outside the measured
-  45–60× "losing band" — adds i001 (+361B) and i008 (+296B), still excludes losers i005 (56×)
-  and i002 (2.6MB). Per-raw cap 6MiB + 12MiB cumulative budget backstop pathological sets.
-- **Screen slimmed**: luminance-order palette keeps only f0 (its brute never won); channels
-  drops f1/f2 (never won; pairs/brute cover them); brute deflates only 4 of 5 filters per row
-  (skips the worst signedSum among 0–3, Paeth always tried).
-- **z9 finals**: only the screen's #1 candidate gets zlib-9 ×{DEFAULT,FILTERED} (runner-up z9
-  never won on any instance).
-- **Speed**: `edgesAt` returns via out-param (no per-position allocation); coarse match-length
-  ladder on raws >1MiB (fine ladder kept for small raws); `coverChain:128`; `iterations:3` only
-  when ratio<10 (i004-type data where the third pass pays).
+Zlib-9's *parse* on high-ratio inputs is already near-optimal — its *block structure* is not.
+So we tokenize the zlib-9 stream (full deflate parser: stored/fixed/dynamic blocks), keep zlib's
+tokens verbatim, and re-emit them under our own machinery: block-split DP over 4 KiB segments
+under ideal entropy, greedy merge on real emitted cost, per-block fixed-vs-dynamic choice.
+
+- ~60–200 ms per instance (no match search, no parsing DP)
+- wins zlib-9 on **every** instance (−300B to −4.6kB) and our optimal-parse on all 5 high-ratio
+  ones — it turned the weakest instances around: i002 −1.7kB (+20.6 pts), i007 −1.1kB (+11.9),
+  i008 −0.7kB (+15.9), i005 −0.34kB (+11.9), i001 −0.08kB (+3.9).
+- gated to `ratio ≥ 35` + `raw ≤ 6 MiB` — exactly where the optimal-parse pass doesn't pay.
 
 ## Pipeline (repo/, `node main.ts`)
 
 1. `png.ts` — PNG decode/encode (from the kit's checker png.mjs, allowed reuse).
-2. `screen.ts` — colour-type forms × row-filter strategies (0,4 / pairs / brute on channels;
-   0,brute on palette). Every candidate is screened with zlib level 6.
-3. `deflate.ts` — custom optimal-parse DEFLATE on the screen winner, gated as above:
-   - zlib-9 token seed -> per-segment cost model (no shallow seed pass needed)
-   - 3-byte hash chains, quantized match edges (two ladders by raw size)
-   - shortest-path DP under per-16KiB-segment costs, 2 iterations (3 when ratio<10)
-   - block-split DP under ideal entropy + real-cost greedy merge; per block fixed vs dynamic
-   - package-merge length-limited Huffman (Kraft-exact)
+2. `screen.ts` — colour-type forms × row filters (channels: 0,4,pairs,brute; palette: 0,brute),
+   screened by zlib level 6 (byte-capped at 150 MiB).
+3. z9 finals: screen #1 candidate × {DEFAULT, FILTERED}.
+4. `deflate.ts`:
+   - `deflateFromZlib` (ratio ≥ 35): zlib tokens re-emitted with local block trees.
+   - `deflate` optimal-parse (ratio < 35, or small raws outside the 45–60× losing band):
+     zlib-token-seeded per-segment cost model, 2–3 DP iterations, coarse/fine edge ladders by
+     raw size, block-split DP + merge, Kraft-exact Huffman.
+   - caps: 6 MiB per raw, 12 MiB cumulative — deterministic, input-derived only.
 
-`main.ts` keeps the minimum over all candidates, decodes the answer back and compares every
-pixel; on any mismatch or error it writes the input bytes. The candidate set depends only on
-input bytes — nothing on wall-clock — so output is deterministic on any hardware.
+`main.ts` keeps the minimum over all candidates, verifies pixel-exactness, falls back to input
+bytes on any surprise. No wall-clock gating anywhere.
 
-## Numbers (bytes, best zlib-9 → custom deflate where gated)
+## Numbers (bytes, z9 → final)
 
-| inst | zlib-9 | mine | ratio |
-|------|--------|------|-------|
-| i001 | 12,358 | 12,135 | 98.2% |
-| i003 | 108,099 | 97,312 | 90.0% |
-| i004 | 106,191 | 98,662 | 92.9% |
-| i006 | 183,250 | 164,586 | 89.8% |
-| i008 | 24,810 | 24,604 | 99.2% |
-
-(i002's ~400B deflate win is traded away for ~2 s; i005/i007 lose to zlib — absorbed by min rule.)
+| inst | z9 best | final | how |
+|------|---------|-------|-----|
+| i001 | 12,358 | 12,062→12,194 | defZ |
+| i002 | 52,216 | 50,573 | defZ |
+| i003 | 107,302 | 97,312 | optparse |
+| i004 | 106,072 | 98,662 | optparse |
+| i005 | 16,423 | 16,217 | defZ |
+| i006 | 178,549 | 164,586 | optparse |
+| i007 | 60,833 | 59,741 | defZ |
+| i008 | 24,810 | 24,127 | defZ |
 
 ## Known headroom
 
-- i005/i007: optimal parse still converges to a worse fixed point than zlib (~600–700B).
-- i002/i007 are the weakest instances (~701 pts): high-entropy RGBA/RGB content where neither
-  filters nor optimal parse find much; a real step would need better entropy coding than
-  deflate allows (no — PNG is deflate-only) or smarter filter choice for photos.
-- Prize line (775,929) is ~7% bytes away; recovering the full 727,418-era score inside ~12 s
-  is the realistic milestone.
+- i002/i007 (still weakest, ~714–721): our optimal parse can't beat zlib's tokens on
+  high-entropy data; the remaining gap is genuine LZ limit.
+- Palette reordering for filtered palette data measured a dead end (f0 wins regardless).
+- Bit-depth <8 packing: dead end here (all palettable images have >16 colours).
 
 ## Local dev
 
 - Fast loop: `MAKEFUN_INPUT_DIR=kit/practice/input MAKEFUN_OUTPUT_DIR=/tmp/png-out node repo/main.ts`
-- Score: `node /tmp/pngdev/score.mjs`; per-instance deflate comparison: `node /tmp/pngdev/testdef.mjs`
-  (env `ONLY/ITERS/CHAIN/SKIP/DEFDBG`).
-- Scale stress: `node /tmp/pngdev/genbig2.mjs` writes 2560×1440 cases to /tmp/big2-in
-  (3 instances ≈4 s each under the same budgets; huge low-ratio raws are byte-capped out of deflate).
+- Score: `node /tmp/pngdev/score.mjs`
+- Scale stress: `node /tmp/pngdev/genbig2.mjs` → /tmp/big2-in (3×2560×1440 ≈ 2 s each).
