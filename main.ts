@@ -20,10 +20,14 @@ const FINAL_OPTS: { level: number; memLevel: number; strategy: number }[] = [
 ];
 // Deterministic work caps (never wall-clock). The custom deflate pass only pays off when zlib-9
 // left real room: on this data that's exactly when the zlib output is NOT already tiny relative
-// to the raw (highly compressible inputs are where zlib's parse is near-optimal). A global byte
-// budget backstops pathological sets, and the level-6 screen is likewise byte-capped.
-const DEFLATE_RATIO_GATE = 35; // run deflateOpt iff raw.length < bestZ9(top0) * 35
-const DEFLATE_BYTE_BUDGET = 8 << 20;
+// to the raw (highly compressible inputs are where zlib's parse is near-optimal). Small raws get
+// a wider gate except inside the measured "losing band" (zlib's parse already optimal there).
+// A global byte budget backstops pathological sets, and the level-6 screen is byte-capped too.
+const DEFLATE_RATIO_GATE = 35; // always run deflateOpt when raw.length < bestZ9(top0) * 35
+const DEFLATE_SMALL_RAW = 1 << 20; // ...or when raw is small AND outside the 45-60x losing band
+const DEFLATE_SMALL_LO = 45;
+const DEFLATE_SMALL_HI = 60;
+const DEFLATE_BYTE_BUDGET = 12 << 20;
 const SCREEN_BYTE_BUDGET = 150 << 20;
 
 const chunkBytes = (plte: Uint8Array | null, trns: Uint8Array | null) =>
@@ -61,20 +65,31 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
     const bytes = idat.length + chunkBytes(c.plte, c.trns);
     if (best === null || bytes < best.bytes) best = { colourType: c.colourType, plte: c.plte, trns: c.trns, idat, bytes };
   };
-  const top = cands.slice(0, 2);
+  // Only the screen's best candidate gets zlib-9 (the runner-up never produced the final answer
+  // in measurement, and the screen ranking — not a second zlib pass — is what filters pay for).
+  const top = cands[0];
   let topZ9 = Infinity;
-  for (const c of top) {
-    for (const opt of FINAL_OPTS) {
-      const idat = new Uint8Array(deflateSync(c.raw, opt));
-      if (c === top[0]) topZ9 = Math.min(topZ9, idat.length);
-      consider(c, idat);
+  let seedIdat: Uint8Array | null = null;
+  for (const opt of FINAL_OPTS) {
+    const idat = new Uint8Array(deflateSync(top.raw, opt));
+    if (idat.length < topZ9) {
+      topZ9 = idat.length;
+      seedIdat = idat;
     }
+    consider(top, idat);
   }
-  // Custom optimal-parse deflate: only where zlib left real room (see DEFLATE_RATIO_GATE).
-  if (top[0].raw.length < topZ9 * DEFLATE_RATIO_GATE && top[0].raw.length <= deflateBudget.left) {
-    deflateBudget.left -= top[0].raw.length;
+  // Custom optimal-parse deflate: where zlib left real room (ratio gate), plus small raws outside
+  // the measured losing band. The zlib-9 stream seeds the cost model (better basin, less work).
+  const raw = top.raw;
+  const ratio = raw.length / topZ9;
+  const gated =
+    (ratio < DEFLATE_RATIO_GATE ||
+      (raw.length <= DEFLATE_SMALL_RAW && (ratio < DEFLATE_SMALL_LO || ratio > DEFLATE_SMALL_HI))) &&
+    raw.length <= 6 << 20; // a single huge low-ratio raw would eat the whole time budget
+  if (gated && raw.length <= deflateBudget.left) {
+    deflateBudget.left -= raw.length;
     try {
-      consider(top[0], deflateOpt(top[0].raw, { iterations: 2, maxChain: 512 }));
+      consider(top, deflateOpt(raw, { iterations: ratio < 10 ? 3 : 2, maxChain: 512, coverChain: 128, seedZlib: seedIdat! }));
     } catch {
       // any defect in the custom encoder must not lose the zlib answer
     }

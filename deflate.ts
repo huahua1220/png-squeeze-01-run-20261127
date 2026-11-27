@@ -124,16 +124,22 @@ class BitWriter {
 
 // The match lengths the DP considers: every length up to 16, then a sparse ladder to 258.
 // Lossy in principle (an unlisted endpoint must be reached by two tokens), negligible in practice.
-const QLENS: number[] = (() => {
-  const q: number[] = [];
-  for (let l = 3; l <= 16; l++) q.push(l);
-  for (const l of [18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224, 240, 258]) q.push(l);
-  return q;
-})();
-const QIDX = new Int16Array(259).fill(-1); // exact length -> ladder index
-const QBELOW = new Int16Array(259); // length -> index of largest ladder entry <= it
-for (let i = 0; i < QLENS.length; i++) QIDX[QLENS[i]] = i;
-for (let l = 3; l <= 258; l++) QBELOW[l] = QIDX[l] >= 0 ? QIDX[l] : QBELOW[l - 1];
+// Two densities: small raws get the fine ladder (they're cheap anyway), big raws the coarse one.
+function makeLadder(extra: number[]): { qlens: number[]; qidx: Int16Array; qbelow: Int16Array } {
+  const qlens: number[] = [];
+  for (let l = 3; l <= 16; l++) qlens.push(l);
+  for (const l of extra) qlens.push(l);
+  const qidx = new Int16Array(259).fill(-1);
+  const qbelow = new Int16Array(259);
+  for (let i = 0; i < qlens.length; i++) qidx[qlens[i]] = i;
+  for (let l = 3; l <= 258; l++) qbelow[l] = qidx[l] >= 0 ? qidx[l] : qbelow[l - 1];
+  return { qlens, qidx, qbelow };
+}
+const LAD_FINE = makeLadder([18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224, 240, 258]);
+const LAD_COARSE = makeLadder([18, 22, 26, 30, 36, 44, 52, 60, 72, 88, 104, 120, 144, 176, 208, 240, 258]);
+let QLENS = LAD_FINE.qlens;
+let QIDX = LAD_FINE.qidx;
+let QBELOW = LAD_FINE.qbelow;
 
 /**
  * The match edges at position i: chain entries arrive nearest-first, so for every length the nearest
@@ -150,7 +156,8 @@ export function edgesAt(
   lenArr: Uint16Array,
   maxChain: number,
   nice: number,
-): { count: number; longest: number } {
+  out: Int32Array, // [count, longest, bestDist] — avoids a per-position allocation
+): void {
   const maxL = Math.min(MAX_MATCH, n - i);
   let covered = MIN_MATCH - 1;
   let count = 0;
@@ -185,7 +192,9 @@ export function edgesAt(
     }
     p = prev[p & 32767];
   }
-  return { count, longest: covered, bestDist };
+  out[0] = count;
+  out[1] = covered;
+  out[2] = bestDist;
 }
 
 export interface ParseResult {
@@ -217,6 +226,7 @@ export function parse(
   dist[0] = 0;
   const lenArr = new Uint16Array(300);
   const distArr = new Uint16Array(300);
+  const eo = new Int32Array(3);
   head.fill(-1);
   let coverEnd = 0;
   for (let i = 0; i < n; i++) {
@@ -238,7 +248,9 @@ export function parse(
     // Positions covered by a long match get only a shallow search: the chain head almost surely
     // continues the same match, so a few candidates suffice to price every length.
     const mc = i < coverEnd && coverChain < maxChain ? coverChain : maxChain;
-    const { count, longest } = edgesAt(data, i, n, chainHead, prev, distArr, lenArr, mc, nice);
+    edgesAt(data, i, n, chainHead, prev, distArr, lenArr, mc, nice, eo);
+    const count = eo[0];
+    const longest = eo[1];
     if (count > 0) {
       const lenBase = (i >> SEG_BITS) * 259;
       const distBase = (i >> SEG_BITS) * 30;
@@ -272,13 +284,17 @@ export function greedyParse(
   head.fill(-1);
   const lenArr = new Uint16Array(300);
   const distArr = new Uint16Array(300);
+  const eo = new Int32Array(3);
   for (let i = 0; i < n; ) {
     if (i + MIN_MATCH <= n) {
       const h = hashOf(i);
       const chainHead = head[h];
       prev[i & 32767] = chainHead;
       head[h] = i;
-      const { count, longest, bestDist } = edgesAt(data, i, n, chainHead, prev, distArr, lenArr, maxChain, MAX_MATCH);
+      edgesAt(data, i, n, chainHead, prev, distArr, lenArr, maxChain, MAX_MATCH, eo);
+      const count = eo[0];
+      const longest = eo[1];
+      const bestDist = eo[2];
       if (longest >= MIN_MATCH && count > 0) {
         res.choiceLen[i + longest] = longest;
         res.choiceDist[i + longest] = bestDist;
@@ -293,6 +309,132 @@ export function greedyParse(
 
 const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
 const CL_EXTRA_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7];
+
+/**
+ * Tokenize a zlib stream back into per-SEG lit/len and dist symbol frequencies — a cost-model
+ * seed harvested from zlib's own parse. Returns null on any malformed input (caller falls back
+ * to the shallow-parse seed).
+ */
+export function zlibSeedStats(z: Uint8Array, n: number): { segLit: Uint32Array; segDist: Uint32Array } | null {
+  const nseg = Math.max(1, Math.ceil(n / SEG));
+  const segLit = new Uint32Array(nseg * 286);
+  const segDist = new Uint32Array(nseg * 30);
+  try {
+    let bit = 16; // skip the 2-byte zlib header
+    const get = (k: number): number => {
+      let v = 0;
+      for (let i = 0; i < k; i++) {
+        v |= ((z[bit >> 3] >> (bit & 7)) & 1) << i;
+        bit++;
+      }
+      return v;
+    };
+    const buildTree = (lens: Uint8Array | number[]): { cnt: Uint32Array; min: Uint32Array; sym: Int32Array; max: number } => {
+      let max = 0;
+      for (const l of lens) if (l > max) max = l;
+      const cnt = new Uint32Array(max + 1);
+      for (const l of lens) if (l) cnt[l]++;
+      const min = new Uint32Array(max + 1);
+      let c = 0;
+      for (let l = 1; l <= max; l++) {
+        c = (c + cnt[l - 1]) << 1;
+        min[l] = c;
+      }
+      const sym = new Int32Array(1 << max).fill(-1);
+      const next = Uint32Array.from(min);
+      lens.forEach((l, s) => {
+        if (l) sym[next[l]++] = s;
+      });
+      return { cnt, min, sym, max };
+    };
+    const readSym = (t: { cnt: Uint32Array; min: Uint32Array; sym: Int32Array; max: number }): number => {
+      let c = 0;
+      let l = 0;
+      while (l < t.max) {
+        c = (c << 1) | get(1);
+        l++;
+        const first = t.min[l];
+        if (c >= first && c < first + t.cnt[l]) return t.sym[c];
+      }
+      throw new Error("bad code");
+    };
+    const FIXL = new Uint8Array(288);
+    for (let i = 0; i < 288; i++) FIXL[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+    const FIXD = new Uint8Array(30).fill(5);
+    let pos = 0;
+    while (true) {
+      const bfinal = get(1);
+      const btype = get(2);
+      if (btype === 0) {
+        bit = (bit + 7) & ~7;
+        const len = get(16);
+        get(16);
+        bit += len * 8;
+        pos += len;
+        const s = Math.min(nseg - 1, pos >> SEG_BITS);
+        segLit[s * 286 + 256]++;
+      } else {
+        let lt: ReturnType<typeof buildTree>;
+        let dt: ReturnType<typeof buildTree>;
+        if (btype === 1) {
+          lt = buildTree(FIXL);
+          dt = buildTree(FIXD);
+        } else {
+          const hlit = 257 + get(5);
+          const hdist = 1 + get(5);
+          const hclen = 4 + get(4);
+          const cl = new Uint8Array(19);
+          for (let i = 0; i < hclen; i++) cl[CL_ORDER[i]] = get(3);
+          const ct = buildTree(cl);
+          const lens = new Uint8Array(hlit + hdist);
+          let w = 0;
+          while (w < hlit + hdist) {
+            const s = readSym(ct);
+            if (s < 16) lens[w++] = s;
+            else if (s === 16) {
+              const r = 3 + get(2);
+              const v = lens[w - 1];
+              for (let i = 0; i < r; i++) lens[w++] = v;
+            } else if (s === 17) {
+              const r = 3 + get(3);
+              w += r;
+            } else {
+              const r = 11 + get(7);
+              w += r;
+            }
+          }
+          lt = buildTree(lens.subarray(0, hlit));
+          dt = buildTree(lens.subarray(hlit));
+        }
+        while (true) {
+          const s = readSym(lt);
+          const seg = Math.min(nseg - 1, pos >> SEG_BITS) * 286;
+          if (s < 256) {
+            segLit[seg + s]++;
+            pos++;
+          } else if (s === 256) {
+            segLit[seg + 256]++;
+            break;
+          } else {
+            const li = s - 257;
+            const l = LBASE[li] + get(LEXTRA[li]);
+            const ds = readSym(dt);
+            const d = DBASE[ds] + get(DEXTRA[ds]);
+            if (d > pos) throw new Error("bad dist");
+            segLit[seg + 257 + li]++;
+            segDist[Math.min(nseg - 1, pos >> SEG_BITS) * 30 + ds]++;
+            pos += l;
+          }
+        }
+      }
+      if (bfinal) break;
+    }
+    if (pos !== n) return null;
+  } catch {
+    return null;
+  }
+  return { segLit, segDist };
+}
 
 /** Exact bit cost of a dynamic block's header for the given code lengths. */
 function headerBits(litLen: Uint8Array, distLen: Uint8Array): number {
@@ -471,7 +613,7 @@ function entropyCost(litFreq: Uint32Array, distFreq: Uint32Array, litN: number, 
  * Compress `data` into a zlib stream. `iterations` DP passes refine the Huffman cost model;
  * the final token stream is block-split at SEG-byte granularity and each block gets its own trees.
  */
-export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean; greedyFirst?: boolean } = {}): Uint8Array {
+export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean; greedyFirst?: boolean; seedZlib?: Uint8Array } = {}): Uint8Array {
   const n = data.length;
   const iterations = opts.iterations ?? 3;
   const maxChain = opts.maxChain ?? 2048;
@@ -480,6 +622,14 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
   const skipMin = opts.skipMin ?? 32;
   const blockDp = opts.blockDp ?? true;
   const greedyFirst = opts.greedyFirst ?? false;
+  // A zlib stream of this same data (e.g. the zlib-9 candidate): tokenize it and seed the cost
+  // model from zlib's own parse instead of a shallow first pass — a better basin at less cost.
+  const seed = opts.seedZlib !== undefined ? zlibSeedStats(opts.seedZlib, n) : null;
+  // Small raws are cheap enough for the fine edge ladder; big ones take the coarse one.
+  const lad = n <= 1 << 20 ? LAD_FINE : LAD_COARSE;
+  QLENS = lad.qlens;
+  QIDX = lad.qidx;
+  QBELOW = lad.qbelow;
 
   const head = new Int32Array(HSIZE);
   const prev = new Int32Array(WSIZE);
@@ -498,6 +648,21 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
     for (let b = 0; b < 256; b++) segLitCost[s * 256 + b] = fixedLitLen(b);
     for (let l = 3; l <= 258; l++) segLenCost[s * 259 + l] = fixedLitLen(257 + LSYM[l]) + LEXTRA[LSYM[l]];
     for (let d = 0; d < 30; d++) segDistCost[s * 30 + d] = 5;
+  }
+  if (seed !== null) {
+    const nf = new Uint32Array(286);
+    const df = new Uint32Array(30);
+    for (let k = 0; k < nseg; k++) {
+      nf.set(seed.segLit.subarray(k * 286, k * 286 + 286));
+      df.set(seed.segDist.subarray(k * 30, k * 30 + 30));
+      if (nf[0] + nf[1] === 0) nf[0]++;
+      if (df[0] + df[1] === 0) df[0]++;
+      const ll = huffmanLengths(nf, 15);
+      const dl = huffmanLengths(df, 15);
+      for (let s = 0; s < 256; s++) segLitCost[k * 256 + s] = ll[s] || 9;
+      for (let l = 3; l <= 258; l++) segLenCost[k * 259 + l] = (ll[257 + LSYM[l]] || 9) + LEXTRA[LSYM[l]];
+      for (let s = 0; s < 30; s++) segDistCost[k * 30 + s] = dl[s] || 9;
+    }
   }
 
   const tok = new Int32Array(2 * n + 4);
@@ -531,7 +696,7 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
   let segDistLen: Uint8Array[] = [];
   for (let it = 0; it < iterations; it++) {
     if (it === 0 && greedyFirst) greedyParse(data, head, prev, hashOf, maxChain, res);
-    else if (it === 0 && iterations > 1) {
+    else if (it === 0 && iterations > 1 && seed === null) {
       // The first pass only seeds the cost model with approximate statistics; a cheap shallow
       // parse is nearly as good a seed and much faster.
       parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, 64, nice, skipMin, 4, res);

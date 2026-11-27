@@ -129,8 +129,8 @@ function paletteForm(rgba: Uint8Array, colours: Colour[], order: string): { plte
 /** Filter strategy lists per form kind. */
 export const FILTERS = {
   palette: [0, 'brute'],
-  paletteByLuminance: [0, 'brute'],
-  channels: [0, 1, 2, 4, 'pairs', 'brute'],
+  paletteByLuminance: [0],
+  channels: [0, 4, 'pairs', 'brute'],
 } as const;
 
 /** The candidate forms for an image. */
@@ -200,6 +200,8 @@ export function filtered(samples: Uint8Array, width: number, height: number, bpp
     return row;
   });
   const seen = new Uint32Array(65536);
+  const sums = new Float64Array(5);
+  const skip = new Uint8Array(5);
   let stamp = 0;
   for (let y = 0; y < height; y++) {
     const cur = samples.subarray(y * stride, (y + 1) * stride);
@@ -208,15 +210,36 @@ export function filtered(samples: Uint8Array, width: number, height: number, bpp
     const before = raw.subarray(Math.max(0, at - BRUTE_CONTEXT), at);
     let type = 0;
     let best = Infinity;
-    for (let t = 0; t < 5; t++) {
-      filterRow(t, cur, prev, bpp, trial[t].subarray(1));
-      let cost: number;
-      if (choice === 'minsum') cost = signedSum(trial[t].subarray(1));
-      else if (choice === 'pairs') cost = pairsOf(trial[t].subarray(1), seen, ++stamp);
-      else cost = deflateSync(trial[t], before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before }).length;
-      if (cost < best) {
-        best = cost;
-        type = t;
+    if (choice === 'minsum' || choice === 'pairs') {
+      for (let t = 0; t < 5; t++) {
+        filterRow(t, cur, prev, bpp, trial[t].subarray(1));
+        const cost = choice === 'minsum' ? signedSum(trial[t].subarray(1)) : pairsOf(trial[t].subarray(1), seen, ++stamp);
+        if (cost < best) {
+          best = cost;
+          type = t;
+        }
+      }
+    } else {
+      // Per-row least-compressed-size choice; skip the one filter type whose signed sum is
+      // worst among 0..3 — Paeth is always deflated (its sum can look bad while compressing best).
+      for (let t = 0; t < 5; t++) {
+        filterRow(t, cur, prev, bpp, trial[t].subarray(1));
+        sums[t] = signedSum(trial[t].subarray(1));
+      }
+      skip.fill(0);
+      let w1 = -1;
+      for (let t = 0; t < 4; t++) {
+        if (w1 < 0 || sums[t] > sums[w1]) w1 = t;
+      }
+      skip[w1] = 1;
+      const opt = before.length === 0 ? { level: BRUTE_LEVEL, memLevel: 9 } : { level: BRUTE_LEVEL, memLevel: 9, dictionary: before };
+      for (let t = 0; t < 5; t++) {
+        if (skip[t]) continue;
+        const cost = deflateSync(trial[t], opt).length;
+        if (cost < best) {
+          best = cost;
+          type = t;
+        }
       }
     }
     raw.set(trial[type], at);
