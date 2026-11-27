@@ -18,9 +18,13 @@ const FINAL_OPTS: { level: number; memLevel: number; strategy: number }[] = [
   { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
   { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
 ];
-// Deterministic work cap: the custom deflate pass is allowed at most this many raw bytes across all
-// instances (big instances are first-class losers under it: zlib still answers). Never wall-clock.
-const DEFLATE_BYTE_BUDGET = 16 << 20;
+// Deterministic work caps (never wall-clock). The custom deflate pass only pays off when zlib-9
+// left real room: on this data that's exactly when the zlib output is NOT already tiny relative
+// to the raw (highly compressible inputs are where zlib's parse is near-optimal). A global byte
+// budget backstops pathological sets, and the level-6 screen is likewise byte-capped.
+const DEFLATE_RATIO_GATE = 35; // run deflateOpt iff raw.length < bestZ9(top0) * 35
+const DEFLATE_BYTE_BUDGET = 8 << 20;
+const SCREEN_BYTE_BUDGET = 150 << 20;
 
 const chunkBytes = (plte: Uint8Array | null, trns: Uint8Array | null) =>
   (plte === null ? 0 : 12 + plte.length) + (trns === null ? 0 : 12 + trns.length);
@@ -34,17 +38,20 @@ interface Candidate {
 }
 
 /** The smallest PNG we can make of this image. Falls back to the input bytes on any surprise. */
-function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget: { left: number }): Uint8Array {
+function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget: { left: number }, screenBudget: { left: number }): Uint8Array {
   const cands: Candidate[] = [];
   for (const form of formsOf(rgba)) {
     const chunks = chunkBytes(form.plte, form.trns);
     const size = height * (width * form.bpp + 1);
     let spare: Uint8Array | null = null;
     for (const choice of form.filters) {
+      // The first candidate always screens (an answer is guaranteed); later ones obey the byte budget.
+      if (cands.length > 0 && size > screenBudget.left) continue;
       const buf = spare !== null && spare.length === size ? spare : new Uint8Array(size);
       const raw = filtered(form.samples, width, height, form.bpp, choice, buf);
       spare = null;
       const z = deflateSync(raw, SCREEN_OPT);
+      screenBudget.left -= size;
       cands.push({ colourType: form.colourType, plte: form.plte, trns: form.trns, raw, weight: z.length + chunks });
     }
   }
@@ -54,18 +61,20 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
     const bytes = idat.length + chunkBytes(c.plte, c.trns);
     if (best === null || bytes < best.bytes) best = { colourType: c.colourType, plte: c.plte, trns: c.trns, idat, bytes };
   };
-  const top = cands.slice(0, 3);
+  const top = cands.slice(0, 2);
+  let topZ9 = Infinity;
   for (const c of top) {
     for (const opt of FINAL_OPTS) {
-      consider(c, new Uint8Array(deflateSync(c.raw, opt)));
+      const idat = new Uint8Array(deflateSync(c.raw, opt));
+      if (c === top[0]) topZ9 = Math.min(topZ9, idat.length);
+      consider(c, idat);
     }
   }
-  // Custom optimal-parse deflate: the expensive pass, on the screen winner only, while the
-  // deterministic byte budget lasts.
-  if (top[0].raw.length <= deflateBudget.left) {
+  // Custom optimal-parse deflate: only where zlib left real room (see DEFLATE_RATIO_GATE).
+  if (top[0].raw.length < topZ9 * DEFLATE_RATIO_GATE && top[0].raw.length <= deflateBudget.left) {
     deflateBudget.left -= top[0].raw.length;
     try {
-      consider(top[0], deflateOpt(top[0].raw, { iterations: 2, maxChain: 1024 }));
+      consider(top[0], deflateOpt(top[0].raw, { iterations: 2, maxChain: 512 }));
     } catch {
       // any defect in the custom encoder must not lose the zlib answer
     }
@@ -87,6 +96,7 @@ function pixelsEqual(a: Uint8Array, b: Uint8Array): boolean {
 }
 
 const deflateBudget = { left: DEFLATE_BYTE_BUDGET };
+const screenBudget = { left: SCREEN_BYTE_BUDGET };
 for (const id of readdirSync(I).sort()) {
   const inPath = join(I, id, 'image.png');
   const inBytes = new Uint8Array(readFileSync(inPath));
@@ -99,7 +109,7 @@ for (const id of readdirSync(I).sort()) {
   }
   let out: Uint8Array;
   try {
-    out = squeeze(img.rgba, img.width!, img.height!, deflateBudget);
+    out = squeeze(img.rgba, img.width!, img.height!, deflateBudget, screenBudget);
     const read = decodePng(out, { width: img.width!, height: img.height! });
     if (!read.ok || read.rgba === undefined || !pixelsEqual(read.rgba, img.rgba) || out.length >= inBytes.length) {
       out = out.length >= inBytes.length ? inBytes : out;
