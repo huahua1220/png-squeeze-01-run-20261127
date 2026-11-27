@@ -499,7 +499,9 @@ export function zlibSeedStats(z: Uint8Array, n: number, wantToks = false): { seg
   } catch {
     return null;
   }
-  return tok === null ? { segLit, segDist } : { segLit, segDist, tok, count: tcount };
+  // Trim to the real token count: the 2n-sized scratch would otherwise pin ~40 MB per stream
+  // during union construction (a dozen streams × big raws pushes past the sandbox's 1 GB).
+  return tok === null ? { segLit, segDist } : { segLit, segDist, tok: tok.slice(0, tcount * 2), count: tcount };
 }
 
 /**
@@ -796,6 +798,7 @@ export function deflateUnion(data: Uint8Array, streams: Uint8Array[], segBits: n
     }
     eend.set(cur.subarray(0, n + 1));
   }
+  toks.length = 0; // release the token arrays before the DP/emit allocations (1 GB sandbox)
 
   const nseg = Math.max(1, Math.ceil(n / SEG));
   const segLitCost = new Float64Array(nseg * 256);
@@ -1170,7 +1173,7 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
   let ulen: Uint16Array | null = null;
   let udist: Uint16Array | null = null;
   const buildUnion = (): void => {
-    const lists: { tok: Int32Array; count: number }[] = [{ tok, count }, ...unionToks];
+    const lists: { tok: Int32Array; count: number }[] = [{ tok: tok.slice(0, count * 2), count }, ...unionToks];
     const cnt2 = new Uint32Array(n + 1);
     let total = 0;
     for (const { tok: tk, count: tc } of lists) {
@@ -1214,6 +1217,7 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
       }
     }
     uend = cur.slice(0, n + 1);
+    unionToks.length = 0; // release stream tokens before the DP/emit allocations (1 GB sandbox)
   };
   for (let it = 0; it < iterations; it++) {
     if (it === 0 && greedyFirst) greedyParse(data, head, prev, hashOf, maxChain, res);
