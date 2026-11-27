@@ -66,9 +66,9 @@ bytes on any surprise. No wall-clock gating anywhere.
 | i003 | 107,302 | 96,962 | optparse+union |
 | i004 | 106,072 | 97,542 | optparse(z1 seed)+4k union emit |
 | i005 | 16,423 | 15,582 | optparse+union+g+4k emit |
-| i006 | 178,549 | 164,563 | optparse+union |
+| i006 | 178,549 | 164,048 | optparse+union+g+shallow basin |
 | i007 | 60,833 | 57,623 | optparse+union+g |
-| i008 | 24,810 | 23,060 | optparse+union |
+| i008 | 24,810 | 22,973 | optparse+union+g+4k emit |
 
 ## Known headroom
 
