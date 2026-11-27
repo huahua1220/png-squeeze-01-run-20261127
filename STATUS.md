@@ -1,11 +1,45 @@
 # png-squeeze-01 — status
 
-Result: **751,377** on the practice instance (official `grade-local`, docker, twice, both
+Result: **752,001** on the practice instance (official `grade-local`, docker, twice, both
 byte-for-byte identical, no `wall_budget_over_half` flag). Run time ≈12 s of the 60 s budget,
-peak RSS ≈377 MB of the 1 GB sandbox cap.
+peak RSS ≈380 MB of the 512 MB sandbox cap (1 CPU, 60 s wall — competition.yaml).
 
 History: 727,418 @33s → timeout → 724,255 @22s → timeout → 720,822 @12s → graded (rank 332)
-→ 725,345 @12s → 733,372 @12s → 745,465 @12s → 748,683 @12s → this build: **+2,694**.
+→ 725,345 @12s → 733,372 @12s → 745,465 @12s → 748,683 @12s → 751,377 @12s
+→ this build: **+624**.
+
+Round 8 — shared basin tokenize + seedStats re-emit + lossless edge compaction:
+
+- **Tokenize once**: every union basin stream is parsed by `zlibSeedStats` a single time
+  (`streamToks`, index-aligned with `unionStreams`); both the optimal parse's union pass
+  (`unionToksExtra`) and the 4 KiB re-emit (`extraToks`) share those lists — saves re-parsing
+  ~10 streams per instance.
+- **`tokOut` export**: `deflate()` now exports its final pass (tokens + segLit/segDist stats);
+  `deflateUnion` takes it as `seedStats` — the re-emit seeds straight from our own parse,
+  no re-tokenize of the emitted stream (measured equal quality, −~1 s total).
+- **Lossless edge compaction**: union edge sets keep only the cheapest dist per (pos,len)
+  under the live cost model — dominated edges can never win the DP. Replaces an O(k²) dedup
+  in both `deflateUnion` and `deflate()`'s `buildUnion` (`compactUnion` runs right before
+  the union pass so it sees the updated cost table). Scores unchanged.
+- **`emitParsed` @ 8 KiB**: for the big gated raw that skips the union re-emit (i003), the
+  optimal parse's own tokens are re-emitted at finer block granularity — −74 B for ~0.2 s.
+- **Brute filters skipped above 2 MiB**: their z6-screening win did not survive optimal
+  parsing — i003 switches to pairs-raw (−271 B at opt level).
+- **Positional-arg bug archaeology**: round-7's `[gtok]` actually landed on `augment`
+  (truthy → augment silently on, gtok never reached extraToks). Fixed: augment is a real
+  win on every instance and is now explicit in both deflateUnion call sites.
+- **Re-emit budget cut**: the 4 KiB union re-emit only pays on raws ≤ 1.25 MiB and the
+  stok big raw (i006); on i002/i007-class raws it earned ~90–115 B for 0.6–1 s — the worst
+  byte-per-second left, so they take the cheap emitParsed middle ground or plain opt.
+- i006 `shallowFirst`: −427 B *and* faster (its stok basin already feeds the union, so a
+  full pass-1 adds nothing measurable).
+- Token backtrack fix: literal slots in `tok` now store the actual byte (was `choiceDist`),
+  required for the exported tokens to feed stats correctly.
+
+## Sandbox facts (competition.yaml)
+
+1 CPU, **512 MB** memory, 64 pids, 60 s wall for all 8 instances, two executions byte-identical.
+Single CPU ⇒ worker_threads is pointless; keep peak RSS well under 512 MB.
 
 Round 7 — per-instance basin strategy + final fine-grained re-emit:
 
@@ -61,14 +95,14 @@ bytes on any surprise. No wall-clock gating anywhere.
 
 | inst | z9 best | final | how |
 |------|---------|-------|-----|
-| i001 | 12,358 | 11,514 | optparse+union+g+4k emit |
+| i001 | 12,358 | 11,512 | optparse+union+g+4k re-emit |
 | i002 | 52,216 | 48,394 | optparse+union+g (shallow p1) |
-| i003 | 107,302 | 96,962 | optparse+union |
-| i004 | 106,072 | 97,542 | optparse(z1 seed)+4k union emit |
-| i005 | 16,423 | 15,582 | optparse+union+g+4k emit |
-| i006 | 178,549 | 164,048 | optparse+union+g+shallow basin |
+| i003 | 108,324 | 96,738 | pairs-raw optparse+union+8k emitParsed |
+| i004 | 106,321 | 97,524 | optparse(z1 seed)+4k union re-emit |
+| i005 | 16,423 | 15,578 | optparse+union+g+4k re-emit |
+| i006 | 183,250 | 163,142 | optparse+union+g+stok, shallowFirst, 4k re-emit |
 | i007 | 60,833 | 57,623 | optparse+union+g |
-| i008 | 24,810 | 22,973 | optparse+union+g+4k emit |
+| i008 | 24,810 | 22,973 | optparse+union+g+4k re-emit |
 
 ## Known headroom
 
