@@ -66,7 +66,7 @@ bytes on any surprise. No wall-clock gating anywhere.
 | i004 | 106,072 | 98,662 | optparse (union bad basin) |
 | i005 | 16,423 | 15,699 | optparse+union |
 | i006 | 178,549 | 164,563 | optparse+union |
-| i007 | 60,833 | 58,411 | union |
+| i007 | 60,833 | 57,714 | optparse+union |
 | i008 | 24,810 | 23,060 | optparse+union |
 
 ## Known headroom
