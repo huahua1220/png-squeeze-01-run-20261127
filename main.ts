@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { constants, deflateSync } from 'node:zlib';
 import { decodePng, ihdrOf, pngOf } from './png.ts';
 import { filtered, formsOf } from './screen.ts';
-import { deflate as deflateOpt } from './deflate.ts';
+import { deflate as deflateOpt, deflateFromZlib } from './deflate.ts';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -82,6 +82,16 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
   // the measured losing band. The zlib-9 stream seeds the cost model (better basin, less work).
   const raw = top.raw;
   const ratio = raw.length / topZ9;
+  // High-ratio inputs are where zlib's parse is already near-optimal — but its block structure
+  // is not: re-emitting its own tokens under our block-split DP + merge wins cheaply there.
+  if (ratio >= DEFLATE_RATIO_GATE && raw.length <= 6 << 20) {
+    try {
+      const re = deflateFromZlib(raw, seedIdat!, 12);
+      if (re !== null) consider(top, re);
+    } catch {
+      // same rule as the custom encoder: a defect must not lose the zlib answer
+    }
+  }
   const gated =
     (ratio < DEFLATE_RATIO_GATE ||
       (raw.length <= DEFLATE_SMALL_RAW && (ratio < DEFLATE_SMALL_LO || ratio > DEFLATE_SMALL_HI))) &&

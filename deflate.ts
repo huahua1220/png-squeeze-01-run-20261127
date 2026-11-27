@@ -315,10 +315,12 @@ const CL_EXTRA_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7];
  * seed harvested from zlib's own parse. Returns null on any malformed input (caller falls back
  * to the shallow-parse seed).
  */
-export function zlibSeedStats(z: Uint8Array, n: number): { segLit: Uint32Array; segDist: Uint32Array } | null {
+export function zlibSeedStats(z: Uint8Array, n: number, wantToks = false): { segLit: Uint32Array; segDist: Uint32Array; tok?: Int32Array; count?: number } | null {
   const nseg = Math.max(1, Math.ceil(n / SEG));
   const segLit = new Uint32Array(nseg * 286);
   const segDist = new Uint32Array(nseg * 30);
+  const tok = wantToks ? new Int32Array(2 * n + 4) : null;
+  let tcount = 0;
   try {
     let bit = 16; // skip the 2-byte zlib header
     const get = (k: number): number => {
@@ -369,8 +371,20 @@ export function zlibSeedStats(z: Uint8Array, n: number): { segLit: Uint32Array; 
         bit = (bit + 7) & ~7;
         const len = get(16);
         get(16);
+        const byteAt = bit >> 3;
         bit += len * 8;
-        pos += len;
+        if (tok !== null) {
+          for (let k = 0; k < len; k++) {
+            segLit[Math.min(nseg - 1, pos >> SEG_BITS) * 286 + z[byteAt + k]]++;
+            tok[tcount * 2] = 0;
+            tok[tcount * 2 + 1] = z[byteAt + k];
+            tcount++;
+            pos++;
+          }
+        } else {
+          for (let k = 0; k < len; k++) segLit[Math.min(nseg - 1, pos >> SEG_BITS) * 286 + z[byteAt + k]]++;
+          pos += len;
+        }
         const s = Math.min(nseg - 1, pos >> SEG_BITS);
         segLit[s * 286 + 256]++;
       } else {
@@ -411,6 +425,11 @@ export function zlibSeedStats(z: Uint8Array, n: number): { segLit: Uint32Array; 
           const seg = Math.min(nseg - 1, pos >> SEG_BITS) * 286;
           if (s < 256) {
             segLit[seg + s]++;
+            if (tok !== null) {
+              tok[tcount * 2] = 0;
+              tok[tcount * 2 + 1] = s;
+              tcount++;
+            }
             pos++;
           } else if (s === 256) {
             segLit[seg + 256]++;
@@ -423,6 +442,11 @@ export function zlibSeedStats(z: Uint8Array, n: number): { segLit: Uint32Array; 
             if (d > pos) throw new Error("bad dist");
             segLit[seg + 257 + li]++;
             segDist[Math.min(nseg - 1, pos >> SEG_BITS) * 30 + ds]++;
+            if (tok !== null) {
+              tok[tcount * 2] = l;
+              tok[tcount * 2 + 1] = d;
+              tcount++;
+            }
             pos += l;
           }
         }
@@ -433,7 +457,182 @@ export function zlibSeedStats(z: Uint8Array, n: number): { segLit: Uint32Array; 
   } catch {
     return null;
   }
-  return { segLit, segDist };
+  return tok === null ? { segLit, segDist } : { segLit, segDist, tok, count: tcount };
+}
+
+/**
+ * Re-emit a zlib stream's own tokenization under our block-split + Huffman machinery: zlib's
+ * parse with locally-adapted trees. Cheap (no match search, no DP) and often wins where zlib's
+ * single/few global trees lose on mixed content. Returns null on malformed input.
+ */
+export function deflateFromZlib(data: Uint8Array, z: Uint8Array, segBits: number = SEG_BITS): Uint8Array | null {
+  const n = data.length;
+  const nseg = Math.max(1, Math.ceil(n / (1 << segBits)));
+  const st = zlibSeedStats(z, n, true);
+  if (st === null || st.tok === undefined || st.count === undefined) return null;
+  const tok = st.tok;
+  const count = st.count;
+  const startPos = new Uint32Array(count + 1);
+  const segTokEnd = new Uint32Array(nseg + 1);
+  const preLit = new Uint32Array((nseg + 1) * 286);
+  const preDist = new Uint32Array((nseg + 1) * 30);
+  {
+    let pos = 0;
+    for (let t = 0; t < count; t++) {
+      startPos[t] = pos;
+      const l = tok[t * 2];
+      const d = tok[t * 2 + 1];
+      const s = Math.min(nseg - 1, pos >> segBits);
+      if (l === 0) {
+        preLit[(s + 1) * 286 + data[pos]]++;
+        pos += 1;
+      } else {
+        preLit[(s + 1) * 286 + 257 + LSYM[l]]++;
+        preDist[(s + 1) * 30 + DSYM[d]]++;
+        pos += l;
+      }
+    }
+    startPos[count] = n;
+    for (let k = 0; k < nseg; k++) {
+      for (let s = 0; s < 286; s++) preLit[(k + 1) * 286 + s] += preLit[k * 286 + s];
+      for (let s = 0; s < 30; s++) preDist[(k + 1) * 30 + s] += preDist[k * 30 + s];
+    }
+    let t = 0;
+    for (let k = 0; k <= nseg; k++) {
+      while (t < count && (startPos[t] >> segBits) < k) t++;
+      segTokEnd[k] = t;
+    }
+  }
+  const tmpLit = new Uint32Array(286);
+  const tmpDist = new Uint32Array(30);
+  const blockCost = (a: number, b: number): number => {
+    let litN = 0;
+    let distN = 0;
+    for (let s = 0; s < 286; s++) {
+      tmpLit[s] = preLit[b * 286 + s] - preLit[a * 286 + s];
+      litN += tmpLit[s];
+    }
+    for (let s = 0; s < 30; s++) {
+      tmpDist[s] = preDist[b * 30 + s] - preDist[a * 30 + s];
+      distN += tmpDist[s];
+    }
+    tmpLit[256]++;
+    litN++;
+    return entropyCost(tmpLit, tmpDist, litN, distN);
+  };
+  let bounds: number[] = [0];
+  if (nseg > 1) {
+    const best = new Float64Array(nseg + 1);
+    const prevB = new Int32Array(nseg + 1);
+    best[0] = 0;
+    for (let b = 1; b <= nseg; b++) {
+      let bv = Infinity;
+      let ba = 0;
+      for (let a = 0; a < b; a++) {
+        const c = best[a] + blockCost(a, b);
+        if (c < bv) {
+          bv = c;
+          ba = a;
+        }
+      }
+      best[b] = bv;
+      prevB[b] = ba;
+    }
+    const chainB: number[] = [];
+    for (let b = nseg; b > 0; b = prevB[b]) chainB.push(prevB[b]);
+    for (let j = chainB.length - 1; j >= 0; j--) bounds.push(chainB[j]);
+  }
+  bounds.push(nseg);
+  // Greedy merge pass with real emitted costs (same as the main path).
+  const realCost = (a: number, b: number): { bits: number; bl: Uint8Array; dl: Uint8Array } => {
+    const nf = new Uint32Array(286);
+    const df = new Uint32Array(30);
+    for (let s = 0; s < 286; s++) nf[s] = preLit[b * 286 + s] - preLit[a * 286 + s];
+    for (let s = 0; s < 30; s++) df[s] = preDist[b * 30 + s] - preDist[a * 30 + s];
+    nf[256]++;
+    if (nf[0] + nf[1] === 0) nf[0]++;
+    if (df[0] + df[1] === 0) df[0]++;
+    const bl = huffmanLengths(nf, 15);
+    const dl = huffmanLengths(df, 15);
+    let bits = headerBits(bl, dl);
+    let fix = 0;
+    for (let s = 0; s < 286; s++) {
+      bits += nf[s] * bl[s];
+      fix += nf[s] * (s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8);
+    }
+    for (let s = 0; s < 30; s++) {
+      bits += df[s] * dl[s];
+      fix += df[s] * 5;
+    }
+    return { bits: Math.min(bits, fix), bl, dl };
+  };
+  const items: { a: number; b: number; bits: number; bl: Uint8Array; dl: Uint8Array }[] = [];
+  for (let j = 0; j + 1 < bounds.length; j++) {
+    const a = bounds[j];
+    const b = bounds[j + 1];
+    const rc = realCost(a, b);
+    items.push({ a, b, bits: rc.bits, bl: rc.bl, dl: rc.dl });
+  }
+  let merged = true;
+  while (merged && items.length > 1) {
+    merged = false;
+    for (let j = 0; j + 1 < items.length; j++) {
+      const rc = realCost(items[j].a, items[j + 1].b);
+      if (rc.bits < items[j].bits + items[j + 1].bits) {
+        items.splice(j, 2, { a: items[j].a, b: items[j + 1].b, bits: rc.bits, bl: rc.bl, dl: rc.dl });
+        merged = true;
+        break;
+      }
+    }
+  }
+  const FIXL = new Uint8Array(288);
+  for (let i = 0; i < 288; i++) FIXL[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+  const FIXD = new Uint8Array(30).fill(5);
+  const nf2 = new Uint32Array(286);
+  const df2 = new Uint32Array(30);
+  const bw = new BitWriter();
+  for (let j = 0; j < items.length; j++) {
+    const a = items[j].a;
+    const b = items[j].b;
+    nf2.fill(0);
+    df2.fill(0);
+    for (let s = 0; s < 286; s++) nf2[s] = preLit[b * 286 + s] - preLit[a * 286 + s];
+    for (let s = 0; s < 30; s++) df2[s] = preDist[b * 30 + s] - preDist[a * 30 + s];
+    const bl = items[j].bl;
+    const dl = items[j].dl;
+    let dyn = headerBits(bl, dl);
+    let fix = 0;
+    for (let s = 0; s < 286; s++) {
+      dyn += nf2[s] * bl[s];
+      fix += nf2[s] * FIXL[s];
+    }
+    for (let s = 0; s < 30; s++) {
+      dyn += df2[s] * dl[s];
+      fix += df2[s] * 5;
+    }
+    const useDyn = dyn <= fix;
+    bw.put(j === items.length - 1 ? 1 : 0, 1);
+    bw.put(useDyn ? 2 : 1, 2);
+    emitBlock(bw, data, tok, startPos, segTokEnd[a], segTokEnd[b], useDyn ? bl : FIXL, useDyn ? dl : FIXD, useDyn);
+  }
+  const def = bw.finish();
+  const out = new Uint8Array(2 + def.length + 4);
+  out[0] = 0x78;
+  out[1] = 0xda;
+  out.set(def, 2);
+  let a1 = 1;
+  let b1 = 0;
+  for (let i = 0; i < n; ) {
+    const end = Math.min(n, i + 5552);
+    for (; i < end; i++) {
+      a1 += data[i];
+      b1 += a1;
+    }
+    a1 %= 65521;
+    b1 %= 65521;
+  }
+  new DataView(out.buffer).setUint32(2 + def.length, ((b1 << 16) | a1) >>> 0);
+  return out;
 }
 
 /** Exact bit cost of a dynamic block's header for the given code lengths. */
