@@ -6,6 +6,7 @@ import { join } from 'node:path';
 import { constants, deflateSync } from 'node:zlib';
 import { decodePng, ihdrOf, pngOf } from './png.ts';
 import { filtered, formsOf } from './screen.ts';
+import { deflate as deflateOpt } from './deflate.ts';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -61,6 +62,16 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
     for (const opt of FINAL_OPTS) {
       if (elapsed() > SOFT_MS) break;
       consider(c, new Uint8Array(deflateSync(c.raw, opt)));
+    }
+  }
+  // Custom optimal-parse deflate: the expensive pass, on the leaders only while time remains.
+  for (let j = 0; j < top.length; j++) {
+    const c = top[j];
+    if (elapsed() > (j === 0 ? SOFT_MS * 0.8 : SOFT_MS * 0.5)) break;
+    try {
+      consider(c, deflateOpt(c.raw));
+    } catch {
+      // any defect in the custom encoder must not lose the zlib answer
     }
   }
   const w = best!;

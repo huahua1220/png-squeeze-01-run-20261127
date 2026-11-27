@@ -1,0 +1,665 @@
+// A zlib-format DEFLATE compressor, written from scratch. Pipeline:
+//   1. hash-chain match finding -> for each position, the nearest distance reaching every match length;
+//   2. shortest-path DP over the stream under a Huffman cost model, iterated (estimate -> parse ->
+//      real code lengths -> re-parse);
+//   3. the token stream is split into blocks at 32 KiB segment boundaries by a DP that minimizes the
+//      sum of per-block entropy estimates + block header cost;
+//   4. each block emitted as one dynamic-Huffman deflate block inside a single zlib stream.
+
+const LBASE = [3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131, 163, 195, 227, 258];
+const LEXTRA = [0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0];
+const DBASE = [1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537, 2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577];
+const DEXTRA = [0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13];
+
+// length (3..258) -> code index 0..28 (symbol 257+i); distance (1..32768) -> code index 0..29
+const LSYM = new Uint8Array(259);
+const LEXTRA_V = new Uint8Array(259);
+for (let i = 0; i < 29; i++) {
+  const lo = LBASE[i];
+  const hi = i === 28 ? 258 : LBASE[i + 1] - 1;
+  for (let l = lo; l <= hi && l <= 258; l++) {
+    LSYM[l] = i;
+    LEXTRA_V[l] = l - lo;
+  }
+}
+const DSYM = new Uint8Array(32769);
+const DEXTRA_V = new Uint16Array(32769);
+for (let i = 0; i < 30; i++) {
+  const lo = DBASE[i];
+  const hi = i === 29 ? 32768 : DBASE[i + 1] - 1;
+  for (let d = lo; d <= hi; d++) {
+    DSYM[d] = i;
+    DEXTRA_V[d] = d - lo;
+  }
+}
+
+const WSIZE = 32768;
+const MAX_MATCH = 258;
+const MIN_MATCH = 3;
+const HBITS = 16;
+const HSIZE = 1 << HBITS;
+const SEG_BITS = 14;
+const SEG = 1 << SEG_BITS; // block-split granularity in raw bytes
+const HDR_BITS = 400; // estimated dynamic-block header cost used by the split DP
+
+function fixedLitLen(b: number): number {
+  return b < 144 ? 8 : b < 256 ? 9 : b < 280 ? 7 : 8;
+}
+
+/** Bit-length-limited Huffman code lengths for `freq`: package-merge, optimal under the length cap. */
+export function huffmanLengths(freq: Uint32Array, maxBits: number): Uint8Array {
+  const n = freq.length;
+  const lengths = new Uint8Array(n);
+  const leaves: { w: number; set: number[] }[] = [];
+  for (let s = 0; s < n; s++) if (freq[s] > 0) leaves.push({ w: freq[s], set: [s] });
+  if (leaves.length === 0) return lengths;
+  if (leaves.length === 1) {
+    lengths[leaves[0].set[0]] = 1;
+    return lengths;
+  }
+  leaves.sort((a, b) => a.w - b.w || a.set[0] - b.set[0]);
+  const need = 2 * (leaves.length - 1);
+  let prev: { w: number; set: number[] }[] = [];
+  for (let level = 0; level < maxBits; level++) {
+    const packs: { w: number; set: number[] }[] = [];
+    for (let j = 0; j + 1 < prev.length; j += 2) {
+      packs.push({ w: prev[j].w + prev[j + 1].w, set: prev[j].set.concat(prev[j + 1].set) });
+    }
+    const merged: { w: number; set: number[] }[] = [];
+    let a = 0;
+    let b = 0;
+    while (merged.length < need && (a < leaves.length || b < packs.length)) {
+      const takeLeaf = b >= packs.length || (a < leaves.length && (leaves[a].w < packs[b].w || (leaves[a].w === packs[b].w && leaves[a].set[0] <= packs[b].set[0])));
+      merged.push(takeLeaf ? leaves[a++] : packs[b++]);
+    }
+    prev = merged;
+  }
+  for (const item of prev) for (const s of item.set) lengths[s]++;
+  return lengths;
+}
+
+/** Canonical codes from lengths, each bit-reversed for LSB-first packing. */
+export function canonCodes(lengths: Uint8Array): Uint16Array {
+  const max = 15;
+  const blCount = new Uint32Array(max + 1);
+  for (const l of lengths) blCount[l]++;
+  blCount[0] = 0;
+  const next = new Uint32Array(max + 1);
+  let code = 0;
+  for (let b = 1; b <= max; b++) {
+    code = (code + blCount[b - 1]) << 1;
+    next[b] = code;
+  }
+  const codes = new Uint16Array(lengths.length);
+  for (let s = 0; s < lengths.length; s++) {
+    const l = lengths[s];
+    if (l === 0) continue;
+    const c = next[l]++;
+    let r = 0;
+    for (let k = 0; k < l; k++) r = (r << 1) | ((c >> k) & 1);
+    codes[s] = r;
+  }
+  return codes;
+}
+
+class BitWriter {
+  out: number[] = [];
+  cur = 0;
+  bits = 0;
+  put(v: number, n: number): void {
+    this.cur |= v << this.bits;
+    this.bits += n;
+    while (this.bits >= 8) {
+      this.out.push(this.cur & 0xff);
+      this.cur >>>= 8;
+      this.bits -= 8;
+    }
+  }
+  finish(): Uint8Array {
+    if (this.bits > 0) this.out.push(this.cur & 0xff);
+    return Uint8Array.from(this.out);
+  }
+}
+
+// The match lengths the DP considers: every length up to 16, then a sparse ladder to 258.
+// Lossy in principle (an unlisted endpoint must be reached by two tokens), negligible in practice.
+const QLENS: number[] = (() => {
+  const q: number[] = [];
+  for (let l = 3; l <= 16; l++) q.push(l);
+  for (const l of [18, 20, 22, 24, 26, 28, 30, 32, 36, 40, 44, 48, 52, 56, 60, 64, 72, 80, 88, 96, 104, 112, 120, 128, 144, 160, 176, 192, 208, 224, 240, 258]) q.push(l);
+  return q;
+})();
+const QIDX = new Int16Array(259).fill(-1); // exact length -> ladder index
+const QBELOW = new Int16Array(259); // length -> index of largest ladder entry <= it
+for (let i = 0; i < QLENS.length; i++) QIDX[QLENS[i]] = i;
+for (let l = 3; l <= 258; l++) QBELOW[l] = QIDX[l] >= 0 ? QIDX[l] : QBELOW[l - 1];
+
+/**
+ * The match edges at position i: chain entries arrive nearest-first, so for every length the nearest
+ * distance reaching it is kept. Only ladder lengths (and the true maximum) become DP edges.
+ * Returns edge count and longest length found.
+ */
+export function edgesAt(
+  data: Uint8Array,
+  i: number,
+  n: number,
+  chainHead: number,
+  prev: Int32Array,
+  distArr: Uint16Array,
+  lenArr: Uint16Array,
+  maxChain: number,
+  nice: number,
+): { count: number; longest: number } {
+  const maxL = Math.min(MAX_MATCH, n - i);
+  let covered = MIN_MATCH - 1;
+  let count = 0;
+  let p = chainHead;
+  let chain = maxChain;
+  while (p >= 0 && i - p <= WSIZE && chain > 0) {
+    chain--;
+    if (data[p + covered] === data[i + covered]) {
+      let l = 0;
+      const lim = i + maxL;
+      while (i + l < lim && data[p + l] === data[i + l]) l++;
+      if (l > covered) {
+        for (let q = QBELOW[l]; q >= 0 && QLENS[q] > covered; q--) {
+          lenArr[count] = QLENS[q];
+          distArr[count] = i - p;
+          count++;
+        }
+        if (QIDX[l] < 0) {
+          lenArr[count] = l;
+          distArr[count] = i - p;
+          count++;
+        }
+        covered = l;
+        if (l >= maxL || l >= nice) break;
+        // Once a long match is found, fewer extra candidates are worth testing.
+        if (covered >= 96) chain = Math.min(chain, 2);
+        else if (covered >= 32) chain = Math.min(chain, 8);
+        else if (covered >= 8) chain = Math.min(chain, 16);
+      }
+    }
+    p = prev[p & 32767];
+  }
+  return { count, longest: covered };
+}
+
+export interface ParseResult {
+  choiceLen: Uint16Array; // at each end position: 0 literal else match length
+  choiceDist: Uint16Array;
+  dist: Float64Array;
+}
+
+/** One optimal-parse pass over data with per-segment lit/len costs (nseg x 256 / nseg x 259) and global dist costs. */
+export function parse(
+  data: Uint8Array,
+  segLitCost: Float64Array,
+  segLenCost: Float64Array,
+  segDistCost: Float64Array,
+  head: Int32Array,
+  prev: Int32Array,
+  hashOf: (p: number) => number,
+  maxChain: number,
+  nice: number,
+  skipMin: number,
+  coverChain: number,
+  res: ParseResult,
+): void {
+  const n = data.length;
+  const dist = res.dist;
+  const choiceLen = res.choiceLen;
+  const choiceDist = res.choiceDist;
+  dist.fill(Infinity);
+  dist[0] = 0;
+  const lenArr = new Uint16Array(300);
+  const distArr = new Uint16Array(300);
+  head.fill(-1);
+  let coverEnd = 0;
+  for (let i = 0; i < n; i++) {
+    const base = dist[i];
+    const lc = base + segLitCost[(i >> SEG_BITS) * 256 + data[i]];
+    if (lc < dist[i + 1]) {
+      dist[i + 1] = lc;
+      choiceLen[i + 1] = 0;
+      choiceDist[i + 1] = 0;
+    }
+    if (i + MIN_MATCH > n) continue;
+    let chainHead = -1;
+    if (i + MIN_MATCH <= n) {
+      const h = hashOf(i);
+      chainHead = head[h];
+      prev[i & 32767] = chainHead;
+      head[h] = i;
+    }
+    // Positions covered by a long match get only a shallow search: the chain head almost surely
+    // continues the same match, so a few candidates suffice to price every length.
+    const mc = i < coverEnd && coverChain < maxChain ? coverChain : maxChain;
+    const { count, longest } = edgesAt(data, i, n, chainHead, prev, distArr, lenArr, mc, nice);
+    if (count > 0) {
+      const lenBase = (i >> SEG_BITS) * 259;
+      const distBase = (i >> SEG_BITS) * 30;
+      for (let e = 0; e < count; e++) {
+        const l = lenArr[e];
+        const ds = DSYM[distArr[e]];
+        const c = base + segLenCost[lenBase + l] + segDistCost[distBase + ds] + DEXTRA[ds];
+        if (c < dist[i + l]) {
+          dist[i + l] = c;
+          choiceLen[i + l] = l;
+          choiceDist[i + l] = distArr[e];
+        }
+      }
+    }
+    if (i + longest > coverEnd && longest >= skipMin) coverEnd = i + longest;
+  }
+}
+
+const CL_ORDER = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+const CL_EXTRA_BITS = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 3, 7];
+
+/** Exact bit cost of a dynamic block's header for the given code lengths. */
+function headerBits(litLen: Uint8Array, distLen: Uint8Array): number {
+  let hlit = 286;
+  while (hlit > 257 && litLen[hlit - 1] === 0) hlit--;
+  let hdist = 30;
+  while (hdist > 1 && distLen[hdist - 1] === 0) hdist--;
+  const clArr = new Uint8Array(hlit + hdist);
+  clArr.set(litLen.subarray(0, hlit), 0);
+  clArr.set(distLen.subarray(0, hdist), hlit);
+  const clSym: number[] = [];
+  const clFreq = new Uint32Array(19);
+  for (let i = 0; i < clArr.length; ) {
+    const v = clArr[i];
+    let r = 1;
+    while (i + r < clArr.length && clArr[i + r] === v) r++;
+    i += r;
+    if (v === 0) {
+      while (r >= 11) {
+        const take = Math.min(r, 138);
+        clSym.push(18);
+        clFreq[18]++;
+        r -= take;
+      }
+      if (r >= 3) {
+        clSym.push(17);
+        clFreq[17]++;
+        r = 0;
+      }
+      while (r-- > 0) {
+        clSym.push(0);
+        clFreq[0]++;
+      }
+    } else {
+      clSym.push(v);
+      clFreq[v]++;
+      r--;
+      while (r >= 3) {
+        const take = Math.min(r, 6);
+        clSym.push(16);
+        clFreq[16]++;
+        r -= take;
+      }
+      while (r-- > 0) {
+        clSym.push(v);
+        clFreq[v]++;
+      }
+    }
+  }
+  const clLen = huffmanLengths(clFreq, 7);
+  let hclen = 19;
+  while (hclen > 4 && clLen[CL_ORDER[hclen - 1]] === 0) hclen--;
+  let bits = 14 + 3 * hclen;
+  for (let s = 0; s < clSym.length; s++) bits += clLen[clSym[s]] + CL_EXTRA_BITS[clSym[s]];
+  return bits;
+}
+
+/** Emit one block's dynamic header (if dynamic) + token data (not the zlib wrapper, no BFINAL/BTYPE). */
+function emitBlock(
+  bw: BitWriter,
+  data: Uint8Array,
+  tok: Int32Array,
+  startPos: Uint32Array, // raw start position of each token
+  t0: number,
+  t1: number, // token range [t0, t1)
+  litLen: Uint8Array,
+  distLen: Uint8Array,
+  dynamic: boolean,
+): void {
+  const litCodes = canonCodes(litLen);
+  const distCodes = canonCodes(distLen);
+  if (dynamic) {
+    let hlit = 286;
+    while (hlit > 257 && litLen[hlit - 1] === 0) hlit--;
+    let hdist = 30;
+    while (hdist > 1 && distLen[hdist - 1] === 0) hdist--;
+    const clArr = new Uint8Array(hlit + hdist);
+    clArr.set(litLen.subarray(0, hlit), 0);
+    clArr.set(distLen.subarray(0, hdist), hlit);
+    const clSym: number[] = [];
+    const clExtra: number[] = [];
+    const clFreq = new Uint32Array(19);
+    for (let i = 0; i < clArr.length; ) {
+      const v = clArr[i];
+      let r = 1;
+      while (i + r < clArr.length && clArr[i + r] === v) r++;
+      i += r;
+      if (v === 0) {
+        while (r >= 11) {
+          const take = Math.min(r, 138);
+          clSym.push(18);
+          clExtra.push(take - 11);
+          clFreq[18]++;
+          r -= take;
+        }
+        if (r >= 3) {
+          clSym.push(17);
+          clExtra.push(r - 3);
+          clFreq[17]++;
+          r = 0;
+        }
+        while (r-- > 0) {
+          clSym.push(0);
+          clExtra.push(0);
+          clFreq[0]++;
+        }
+      } else {
+        clSym.push(v);
+        clExtra.push(0);
+        clFreq[v]++;
+        r--;
+        while (r >= 3) {
+          const take = Math.min(r, 6);
+          clSym.push(16);
+          clExtra.push(take - 3);
+          clFreq[16]++;
+          r -= take;
+        }
+        while (r-- > 0) {
+          clSym.push(v);
+          clExtra.push(0);
+          clFreq[v]++;
+        }
+      }
+    }
+    const clLen = huffmanLengths(clFreq, 7);
+    const clCodes = canonCodes(clLen);
+    let hclen = 19;
+    while (hclen > 4 && clLen[CL_ORDER[hclen - 1]] === 0) hclen--;
+    bw.put(hlit - 257, 5);
+    bw.put(hdist - 1, 5);
+    bw.put(hclen - 4, 4);
+    for (let j = 0; j < hclen; j++) bw.put(clLen[CL_ORDER[j]], 3);
+    for (let s = 0; s < clSym.length; s++) {
+      const sym = clSym[s];
+      bw.put(clCodes[sym], clLen[sym]);
+      bw.put(clExtra[s], CL_EXTRA_BITS[sym]);
+    }
+  }
+  let pos = startPos[t0];
+  for (let t = t0; t < t1; t++) {
+    const l = tok[t * 2];
+    const d = tok[t * 2 + 1];
+    if (l === 0) {
+      const b = data[pos];
+      bw.put(litCodes[b], litLen[b]);
+      pos++;
+    } else {
+      const ls = LSYM[l];
+      bw.put(litCodes[257 + ls], litLen[257 + ls]);
+      bw.put(LEXTRA_V[l], LEXTRA[ls]);
+      const ds = DSYM[d];
+      bw.put(distCodes[ds], distLen[ds]);
+      bw.put(DEXTRA_V[d], DEXTRA[ds]);
+      pos += l;
+    }
+  }
+  bw.put(litCodes[256], litLen[256]);
+}
+
+/** Ideal (fractional-bit) cost of one block given its symbol frequencies. */
+function entropyCost(litFreq: Uint32Array, distFreq: Uint32Array, litN: number, distN: number): number {
+  let c = HDR_BITS;
+  for (let s = 0; s < 286; s++) {
+    const f = litFreq[s];
+    if (f > 0) c += f * Math.log2(litN / f);
+  }
+  for (let s = 0; s < 30; s++) {
+    const f = distFreq[s];
+    if (f > 0) c += f * Math.log2(distN / f);
+  }
+  return c;
+}
+
+/**
+ * Compress `data` into a zlib stream. `iterations` DP passes refine the Huffman cost model;
+ * the final token stream is block-split at SEG-byte granularity and each block gets its own trees.
+ */
+export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean } = {}): Uint8Array {
+  const n = data.length;
+  const iterations = opts.iterations ?? 3;
+  const maxChain = opts.maxChain ?? 1024;
+  const coverChain = opts.coverChain ?? maxChain; // full-depth search even inside covered regions
+  const nice = opts.nice ?? 258;
+  const skipMin = opts.skipMin ?? 32;
+  const blockDp = opts.blockDp ?? true;
+
+  const head = new Int32Array(HSIZE);
+  const prev = new Int32Array(WSIZE);
+  const hashOf = (p: number): number => ((data[p] * 0x9e3779b1) ^ (data[p + 1] * 0x85ebca77) ^ (data[p + 2] * 0xc2b2ae3d)) >>> 0 & (HSIZE - 1);
+
+  const res: ParseResult = {
+    choiceLen: new Uint16Array(n + 1),
+    choiceDist: new Uint16Array(n + 1),
+    dist: new Float64Array(n + 1),
+  };
+  const nseg = Math.max(1, Math.ceil(n / SEG));
+  const segLitCost = new Float64Array(nseg * 256);
+  const segLenCost = new Float64Array(nseg * 259);
+  const segDistCost = new Float64Array(nseg * 30); // per-seg dist SYMBOL tree length (extra bits added in parse)
+  for (let s = 0; s < nseg; s++) {
+    for (let b = 0; b < 256; b++) segLitCost[s * 256 + b] = fixedLitLen(b);
+    for (let l = 3; l <= 258; l++) segLenCost[s * 259 + l] = fixedLitLen(257 + LSYM[l]) + LEXTRA[LSYM[l]];
+    for (let d = 0; d < 30; d++) segDistCost[s * 30 + d] = 5;
+  }
+
+  const tok = new Int32Array(2 * n + 4);
+  const startPos = new Uint32Array(n + 2);
+  const segLit = new Uint32Array(nseg * 286);
+  const segDist = new Uint32Array(nseg * 30);
+  const segTokEnd = new Uint32Array(nseg + 1); // first token index whose startPos lies in segment k
+  const preLit = new Uint32Array((nseg + 1) * 286);
+  const preDist = new Uint32Array((nseg + 1) * 30);
+  const tmpLit = new Uint32Array(286);
+  const tmpDist = new Uint32Array(30);
+  const blockCost = (a: number, b: number): number => {
+    let litN = 0;
+    let distN = 0;
+    for (let s = 0; s < 286; s++) {
+      tmpLit[s] = preLit[b * 286 + s] - preLit[a * 286 + s];
+      litN += tmpLit[s];
+    }
+    for (let s = 0; s < 30; s++) {
+      tmpDist[s] = preDist[b * 30 + s] - preDist[a * 30 + s];
+      distN += tmpDist[s];
+    }
+    tmpLit[256]++;
+    litN++;
+    return entropyCost(tmpLit, tmpDist, litN, distN);
+  };
+
+  let count = 0;
+  let bounds: number[] = [0, nseg];
+  let segLitLen: Uint8Array[] = []; // per-block lit/len code lengths, index into bounds-1
+  let segDistLen: Uint8Array[] = [];
+  for (let it = 0; it < iterations; it++) {
+    parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, maxChain, nice, skipMin, coverChain, res);
+    count = 0;
+    let i = n;
+    while (i > 0) {
+      const l = res.choiceLen[i];
+      tok[count * 2] = l;
+      tok[count * 2 + 1] = res.choiceDist[i];
+      count++;
+      i -= l === 0 ? 1 : l;
+    }
+    // Tokens to forward order + each token's raw start position.
+    for (let a = 0, b = count - 1; a < b; a++, b--) {
+      const t0 = tok[a * 2];
+      const t1 = tok[a * 2 + 1];
+      tok[a * 2] = tok[b * 2];
+      tok[a * 2 + 1] = tok[b * 2 + 1];
+      tok[b * 2] = t0;
+      tok[b * 2 + 1] = t1;
+    }
+    segLit.fill(0);
+    segDist.fill(0);
+    let pos = 0;
+    for (let t = 0; t < count; t++) {
+      startPos[t] = pos;
+      const l = tok[t * 2];
+      const d = tok[t * 2 + 1];
+      const s = Math.min(nseg - 1, pos >> SEG_BITS);
+      if (l === 0) {
+        segLit[s * 286 + data[pos]]++;
+        pos += 1;
+      } else {
+        segLit[s * 286 + 257 + LSYM[l]]++;
+        segDist[s * 30 + DSYM[d]]++;
+        pos += l;
+      }
+    }
+    startPos[count] = n;
+    let t = 0;
+    for (let k = 0; k <= nseg; k++) {
+      while (t < count && (startPos[t] >> SEG_BITS) < k) t++;
+      segTokEnd[k] = t;
+    }
+    for (let k = 0; k < nseg; k++) {
+      for (let s = 0; s < 286; s++) preLit[(k + 1) * 286 + s] = preLit[k * 286 + s] + segLit[k * 286 + s];
+      for (let s = 0; s < 30; s++) preDist[(k + 1) * 30 + s] = preDist[k * 30 + s] + segDist[k * 30 + s];
+    }
+    bounds = [0];
+    if (blockDp && nseg > 1) {
+      const best = new Float64Array(nseg + 1);
+      const prevB = new Int32Array(nseg + 1);
+      best[0] = 0;
+      for (let b = 1; b <= nseg; b++) {
+        let bv = Infinity;
+        let ba = 0;
+        for (let a = 0; a < b; a++) {
+          const c = best[a] + blockCost(a, b);
+          if (c < bv) {
+            bv = c;
+            ba = a;
+          }
+        }
+        best[b] = bv;
+        prevB[b] = ba;
+      }
+      const chainB: number[] = [];
+      for (let b = nseg; b > 0; b = prevB[b]) chainB.push(prevB[b]);
+      for (let j = chainB.length - 1; j >= 0; j--) bounds.push(chainB[j]);
+      bounds.push(nseg);
+    } else {
+      bounds.push(nseg);
+    }
+    // Per-block trees -> per-segment cost tables for the next parse pass.
+    segLitLen = [];
+    segDistLen = [];
+    const nf = new Uint32Array(286);
+    const df = new Uint32Array(30);
+    for (let j = 0; j + 1 < bounds.length; j++) {
+      const a = bounds[j];
+      const b = bounds[j + 1];
+      nf.fill(0);
+      df.fill(0);
+      for (let s = 0; s < 286; s++) nf[s] = preLit[b * 286 + s] - preLit[a * 286 + s];
+      for (let s = 0; s < 30; s++) df[s] = preDist[b * 30 + s] - preDist[a * 30 + s];
+      nf[256]++;
+      if (nf[0] + nf[1] === 0) nf[0]++;
+      if (df[0] + df[1] === 0) df[0]++;
+      segLitLen.push(huffmanLengths(nf, 15));
+      segDistLen.push(huffmanLengths(df, 15));
+    }
+    if (it !== iterations - 1) {
+      for (let j = 0; j + 1 < bounds.length; j++) {
+        const ll = segLitLen[j];
+        const dl = segDistLen[j];
+        for (let k = bounds[j]; k < bounds[j + 1]; k++) {
+          for (let s = 0; s < 256; s++) segLitCost[k * 256 + s] = ll[s] || 9;
+          for (let l = 3; l <= 258; l++) segLenCost[k * 259 + l] = (ll[257 + LSYM[l]] || 9) + LEXTRA[LSYM[l]];
+          for (let s = 0; s < 30; s++) segDistCost[k * 30 + s] = dl[s] || 9;
+        }
+      }
+    }
+  }
+  // Emit: last iteration's block boundaries + per-block trees, tokens already in forward order.
+  // Each block picks the cheaper of fixed vs dynamic Huffman.
+  const FIXL = new Uint8Array(288);
+  for (let i = 0; i < 288; i++) FIXL[i] = i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8;
+  const FIXD = new Uint8Array(30).fill(5);
+  const nf2 = new Uint32Array(286);
+  const df2 = new Uint32Array(30);
+  const bw = new BitWriter();
+  for (let j = 0; j + 1 < bounds.length; j++) {
+    const a = bounds[j];
+    const b = bounds[j + 1];
+    nf2.fill(0);
+    df2.fill(0);
+    for (let s = 0; s < 286; s++) nf2[s] = preLit[b * 286 + s] - preLit[a * 286 + s];
+    for (let s = 0; s < 30; s++) df2[s] = preDist[b * 30 + s] - preDist[a * 30 + s];
+    const bl = segLitLen[j];
+    const dl = segDistLen[j];
+    let dyn = headerBits(bl, dl);
+    let fix = 0;
+    for (let s = 0; s < 286; s++) {
+      dyn += nf2[s] * bl[s];
+      fix += nf2[s] * FIXL[s];
+    }
+    for (let s = 0; s < 30; s++) {
+      dyn += df2[s] * dl[s];
+      fix += df2[s] * 5;
+    }
+    const useDyn = dyn <= fix;
+    bw.put(j + 2 === bounds.length ? 1 : 0, 1); // BFINAL
+    bw.put(useDyn ? 2 : 1, 2);
+    emitBlock(bw, data, tok, startPos, segTokEnd[a], segTokEnd[b], useDyn ? bl : FIXL, useDyn ? dl : FIXD, useDyn);
+  }
+  const def = bw.finish();
+  if (typeof process !== "undefined" && process.env?.DEFDBG) {
+    let extra = 0;
+    let pos2 = 0;
+    for (let t = 0; t < count; t++) {
+      const l = tok[t * 2];
+      const d = tok[t * 2 + 1];
+      if (l === 0) pos2++;
+      else {
+        extra += LEXTRA[LSYM[l]] + DEXTRA[DSYM[d]];
+        pos2 += l;
+      }
+    }
+    let ideal = 0;
+    for (let j = 0; j + 1 < bounds.length; j++) {
+      ideal += blockCost(bounds[j], bounds[j + 1]);
+    }
+    console.log(`  [dbg] tokens=${count} blocks=${bounds.length - 1} idealBytes=${Math.ceil((ideal + extra) / 8)} actual=${def.length + 6} extraBits=${extra}`);
+  }
+
+  const out = new Uint8Array(2 + def.length + 4);
+  out[0] = 0x78;
+  out[1] = 0xda;
+  out.set(def, 2);
+  let a = 1;
+  let b = 0;
+  for (let i = 0; i < n; ) {
+    const end = Math.min(n, i + 5552);
+    for (; i < end; i++) {
+      a += data[i];
+      b += a;
+    }
+    a %= 65521;
+    b %= 65521;
+  }
+  new DataView(out.buffer).setUint32(2 + def.length, ((b << 16) | a) >>> 0);
+  return out;
+}
