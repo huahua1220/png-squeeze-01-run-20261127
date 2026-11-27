@@ -39,7 +39,7 @@ const DEFLATE_RATIO_GATE = 35; // always run deflateOpt when raw.length < bestZ9
 const DEFLATE_SMALL_RAW = 1 << 20; // ...or when raw is small AND outside the 45-60x losing band
 const DEFLATE_SMALL_LO = 45;
 const DEFLATE_SMALL_HI = 60;
-const DEFLATE_BYTE_BUDGET = 12 << 20;
+const DEFLATE_BYTE_BUDGET = 16 << 20;
 const SCREEN_BYTE_BUDGET = 150 << 20;
 
 const chunkBytes = (plte: Uint8Array | null, trns: Uint8Array | null) =>
@@ -61,7 +61,11 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
     const chunks = chunkBytes(form.plte, form.trns);
     const size = height * (width * form.bpp + 1);
     let spare: Uint8Array | null = null;
+    let formBest = Infinity;
     for (const choice of form.filters) {
+      // Per-row brute force never wins on near-incompressible data (filters can't help noise):
+      // skip its ~200 ms of per-row deflate trials when the cheap filters already say so.
+      if (choice === 'brute' && formBest < size * 0.02) continue;
       // The first candidate always screens (an answer is guaranteed); later ones obey the byte budget.
       if (cands.length > 0 && size > screenBudget.left) continue;
       const buf = spare !== null && spare.length === size ? spare : new Uint8Array(size);
@@ -69,6 +73,7 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
       spare = null;
       const z = deflateSync(raw, SCREEN_OPT);
       screenBudget.left -= size;
+      if (z.length < formBest) formBest = z.length;
       cands.push({ colourType: form.colourType, plte: form.plte, trns: form.trns, raw, weight: z.length + chunks, z6: new Uint8Array(z) });
     }
   }
@@ -109,20 +114,12 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
   if (raw.length / topZ9 >= 12 && raw.length <= 6 << 20) {
     for (const opt of UNION_OPTS) unionStreams.push(new Uint8Array(deflateSync(raw, opt)));
   }
-  // High-ratio inputs are where zlib's parses are already near-optimal — but its block structure
-  // is not. Union-of-parses DP: take the match edges zlib tried across its z6/z9 streams, re-run the
-  // shortest path under a locally-seeded cost model, then emit with our block split + merge.
-  if (!gated && ratio >= DEFLATE_RATIO_GATE && raw.length <= 6 << 20) {
-    try {
-      const re = deflateUnion(raw, unionStreams, 12, false);
-      if (re !== null) consider(top, re);
-    } catch {
-      // same rule as the custom encoder: a defect must not lose the zlib answer
-    }
-  }
-  // Custom optimal-parse deflate: where zlib left real room (ratio gate), plus small raws outside
-  // the measured losing band. The zlib-9 stream seeds the cost model (better basin, less work).
-  if (gated && raw.length <= deflateBudget.left) {
+  // Custom optimal-parse deflate + union edge sets: where zlib left real room (ratio gate), plus
+  // small raws outside the measured losing band. The zlib-9 stream seeds the cost model; the union
+  // pass relaxes over our pass-1 tokens ∪ zlib basins — our match finder contributes edges zlib
+  // never tried. High-ratio instances take the same path when budget allows (their zlib basins
+  // dominate), else the cheap stream-only union.
+  if (raw.length <= 6 << 20 && raw.length <= deflateBudget.left) {
     deflateBudget.left -= raw.length;
     try {
       consider(top, deflateOpt(raw, {
@@ -134,6 +131,13 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
       }));
     } catch {
       // any defect in the custom encoder must not lose the zlib answer
+    }
+  } else if (!gated && ratio >= DEFLATE_RATIO_GATE && raw.length <= 6 << 20) {
+    try {
+      const re = deflateUnion(raw, unionStreams, 12, false);
+      if (re !== null) consider(top, re);
+    } catch {
+      // same rule as the custom encoder: a defect must not lose the zlib answer
     }
   }
   const w = best!;
@@ -147,9 +151,7 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
 
 /** Exactness check: decode our answer back and compare every channel of every pixel. */
 function pixelsEqual(a: Uint8Array, b: Uint8Array): boolean {
-  if (a.length !== b.length) return false;
-  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
-  return true;
+  return a.length === b.length && Buffer.from(a.buffer, a.byteOffset, a.length).equals(Buffer.from(b.buffer, b.byteOffset, b.length));
 }
 
 const deflateBudget = { left: DEFLATE_BYTE_BUDGET };
