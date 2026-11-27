@@ -1,10 +1,22 @@
 # png-squeeze-01 — status
 
-Result: **745,465** on the practice instance (official `grade-local`, docker, twice, both
-byte-for-byte identical, no `wall_budget_over_half` flag). Run time ≈11.9 s of the 60 s budget.
+Result: **748,683** on the practice instance (official `grade-local`, docker, twice, both
+byte-for-byte identical, no `wall_budget_over_half` flag). Run time ≈11.9 s of the 60 s budget,
+peak RSS ≈474 MB of the 1 GB sandbox cap.
 
 History: 727,418 @33s → timeout → 724,255 @22s → timeout → 720,822 @12s → graded (rank 332)
-→ 725,345 @12s → 733,372 @12s → this build: **+12,093 at the same speed**.
+→ 725,345 @12s → 733,372 @12s → 745,465 @12s → this build: **+3,218 at the same speed**.
+
+Round 6: the union now includes **our own parse's edges** on every instance — high-ratio
+instances upgraded from stream-only `deflateUnion` to full `deflate` (pass-1 match search →
+pass-2 unionParse over pass-1 ∪ zlib basins): i002 −1.3kB, i007 −0.7kB, i005 −0.1kB.
+Funded by: CSR edge dedup, `brute` skipped on near-incompressible data (z6/raw < 2%),
+native Buffer.compare verification. Deflate byte budget 16 MiB; overflow falls back to
+`deflateUnion`.
+
+Round-6 bug found+fixed: Int32Array(2n+4) scratch per tokenized stream pinned ~350 MB on
+big raws → exit-137 OOM in the docker regrade. Now sliced to `2*count` and union token
+lists released right after CSR fill.
 
 ## The winning idea this round: union-of-parses DP
 
@@ -49,10 +61,10 @@ bytes on any surprise. No wall-clock gating anywhere.
 | inst | z9 best | final | how |
 |------|---------|-------|-----|
 | i001 | 12,358 | 11,579 | optparse+union |
-| i002 | 52,216 | 49,914 | union |
+| i002 | 52,216 | 48,597 | optparse+union |
 | i003 | 107,302 | 96,962 | optparse+union |
 | i004 | 106,072 | 98,662 | optparse (union bad basin) |
-| i005 | 16,423 | 15,771 | union |
+| i005 | 16,423 | 15,699 | optparse+union |
 | i006 | 178,549 | 164,563 | optparse+union |
 | i007 | 60,833 | 58,411 | union |
 | i008 | 24,810 | 23,060 | optparse+union |
