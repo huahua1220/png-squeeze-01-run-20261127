@@ -1,35 +1,44 @@
 # png-squeeze-01 — status
 
-Result: **733,372** on the practice instance (official `grade-local`, docker, twice, both
-byte-for-byte identical, no `wall_budget_over_half` flag). Run time ≈11.6 s of the 60 s budget.
+Result: **745,465** on the practice instance (official `grade-local`, docker, twice, both
+byte-for-byte identical, no `wall_budget_over_half` flag). Run time ≈11.9 s of the 60 s budget.
 
 History: 727,418 @33s → timeout → 724,255 @22s → timeout → 720,822 @12s → graded (rank 332)
-→ 725,345 @12s → this build: **+8,027 at the same speed**.
+→ 725,345 @12s → 733,372 @12s → this build: **+12,093 at the same speed**.
 
-## The winning idea this round: `deflateFromZlib`
+## The winning idea this round: union-of-parses DP
 
-Zlib-9's *parse* on high-ratio inputs is already near-optimal — its *block structure* is not.
-So we tokenize the zlib-9 stream (full deflate parser: stored/fixed/dynamic blocks), keep zlib's
-tokens verbatim, and re-emit them under our own machinery: block-split DP over 4 KiB segments
-under ideal entropy, greedy merge on real emitted cost, per-block fixed-vs-dynamic choice.
+Each zlib level/strategy tokenizes the same data differently — different parse *basins*. We
+re-tokenize up to 10 cheap deflate streams (z9d, the screen's retained z6, z8/z7/z5/z4/z3/z1,
+FILTERED-5, RLE-9), take the **union of their (len,dist) match edges** plus literals, and re-run
+the shortest-path DP seeded by zlib's own segment stats. The union can only improve on any single
+basin under the model, while skipping all match search (~0.1–0.9 s per instance).
 
-- ~60–200 ms per instance (no match search, no parsing DP)
-- wins zlib-9 on **every** instance (−300B to −4.6kB) and our optimal-parse on all 5 high-ratio
-  ones — it turned the weakest instances around: i002 −1.7kB (+20.6 pts), i007 −1.1kB (+11.9),
-  i008 −0.7kB (+15.9), i005 −0.34kB (+11.9), i001 −0.08kB (+3.9).
-- gated to `ratio ≥ 35` + `raw ≤ 6 MiB` — exactly where the optimal-parse pass doesn't pay.
+Two places this pays:
+
+- **High-ratio instances** (`deflateUnion`): zlib's parses are near-optimal there; the union of
+  10 basins beats any single one: i007 −2.4kB, i002 −2.6kB, i005 −0.9kB vs round-4 defZ.
+- **Optimal-parse last pass** (`unionParse` inside `deflate`): pass 2 relaxes the union of the
+  pass-1 tokens + seed + extra basins instead of a fresh match search — cheaper *and* admits
+  matches the search misses. Gated off where zlib is a bad basin (ratio < 12, i.e. i004):
+  there it polluted −0.9kB. On i001/i008 the union pass is worth −0.6/−1.7kB.
+
+Other measured pieces: stored-block emission as third per-block choice (tiny win on noise);
+screen trimmed of never-winning filters (palette brute, fixed-Paeth on channels).
 
 ## Pipeline (repo/, `node main.ts`)
 
 1. `png.ts` — PNG decode/encode (from the kit's checker png.mjs, allowed reuse).
-2. `screen.ts` — colour-type forms × row filters (channels: 0,4,pairs,brute; palette: 0,brute),
-   screened by zlib level 6 (byte-capped at 150 MiB).
-3. z9 finals: screen #1 candidate × {DEFAULT, FILTERED}.
+2. `screen.ts` — colour-type forms × row filters (channels: 0,pairs,brute; palette: 0),
+   screened by zlib level 6 (byte-capped at 150 MiB); the winning raw's z6 stream is kept
+   for the union.
+3. z9 DEFAULT on the screen #1 candidate; FILTERED z9 only for gated (optparse) instances —
+   it never won standalone on high-ratio data.
 4. `deflate.ts`:
-   - `deflateFromZlib` (ratio ≥ 35): zlib tokens re-emitted with local block trees.
+   - `deflateUnion` (ratio ≥ 35): union of ~10 zlib basins → local-cost DP → block-split emit.
    - `deflate` optimal-parse (ratio < 35, or small raws outside the 45–60× losing band):
-     zlib-token-seeded per-segment cost model, 2–3 DP iterations, coarse/fine edge ladders by
-     raw size, block-split DP + merge, Kraft-exact Huffman.
+     zlib-token-seeded per-segment cost model; pass 2 = unionParse over pass-1 ∪ basins;
+     block-split DP + merge; Kraft-exact Huffman; per-block stored/fixed/dynamic choice.
    - caps: 6 MiB per raw, 12 MiB cumulative — deterministic, input-derived only.
 
 `main.ts` keeps the minimum over all candidates, verifies pixel-exactness, falls back to input
@@ -39,24 +48,24 @@ bytes on any surprise. No wall-clock gating anywhere.
 
 | inst | z9 best | final | how |
 |------|---------|-------|-----|
-| i001 | 12,358 | 12,062→12,194 | defZ |
-| i002 | 52,216 | 50,573 | defZ |
-| i003 | 107,302 | 97,312 | optparse |
-| i004 | 106,072 | 98,662 | optparse |
-| i005 | 16,423 | 16,217 | defZ |
-| i006 | 178,549 | 164,586 | optparse |
-| i007 | 60,833 | 59,741 | defZ |
-| i008 | 24,810 | 24,127 | defZ |
+| i001 | 12,358 | 11,579 | optparse+union |
+| i002 | 52,216 | 49,914 | union |
+| i003 | 107,302 | 96,962 | optparse+union |
+| i004 | 106,072 | 98,662 | optparse (union bad basin) |
+| i005 | 16,423 | 15,771 | union |
+| i006 | 178,549 | 164,563 | optparse+union |
+| i007 | 60,833 | 58,411 | union |
+| i008 | 24,810 | 23,060 | optparse+union |
 
 ## Known headroom
 
-- i002/i007 (still weakest, ~714–721): our optimal parse can't beat zlib's tokens on
-  high-entropy data; the remaining gap is genuine LZ limit.
-- Palette reordering for filtered palette data measured a dead end (f0 wins regardless).
+- i002/i007 (727–729): genuine LZ limit on high-entropy data; union already harvests every
+  zlib basin. Further gains need a *better* match finder than zlib's (costly).
+- Palette reordering for filtered palette data: dead end (f0 wins regardless).
 - Bit-depth <8 packing: dead end here (all palettable images have >16 colours).
 
 ## Local dev
 
 - Fast loop: `MAKEFUN_INPUT_DIR=kit/practice/input MAKEFUN_OUTPUT_DIR=/tmp/png-out node repo/main.ts`
 - Score: `node /tmp/pngdev/score.mjs`
-- Scale stress: `node /tmp/pngdev/genbig2.mjs` → /tmp/big2-in (3×2560×1440 ≈ 2 s each).
+- Scale stress: `node /tmp/pngdev/genbig2.mjs` → /tmp/big2-in (5×2560×1440 ≈ 1.4 s each).
