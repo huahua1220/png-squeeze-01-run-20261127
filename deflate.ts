@@ -531,7 +531,11 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
   let segDistLen: Uint8Array[] = [];
   for (let it = 0; it < iterations; it++) {
     if (it === 0 && greedyFirst) greedyParse(data, head, prev, hashOf, maxChain, res);
-    else parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, maxChain, nice, skipMin, coverChain, res);
+    else if (it === 0 && iterations > 1) {
+      // The first pass only seeds the cost model with approximate statistics; a cheap shallow
+      // parse is nearly as good a seed and much faster.
+      parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, 64, nice, skipMin, 4, res);
+    } else parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, maxChain, nice, skipMin, coverChain, res);
     count = 0;
     let i = n;
     while (i > 0) {

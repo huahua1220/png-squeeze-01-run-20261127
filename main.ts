@@ -17,8 +17,10 @@ const SCREEN_OPT = { level: 6, memLevel: 8, strategy: constants.Z_DEFAULT_STRATE
 const FINAL_OPTS: { level: number; memLevel: number; strategy: number }[] = [
   { level: 9, memLevel: 9, strategy: constants.Z_DEFAULT_STRATEGY },
   { level: 9, memLevel: 8, strategy: constants.Z_FILTERED },
-  { level: 9, memLevel: 9, strategy: constants.Z_RLE },
 ];
+// Deterministic work cap: the custom deflate pass is allowed at most this many raw bytes across all
+// instances (big instances are first-class losers under it: zlib still answers). Never wall-clock.
+const DEFLATE_BYTE_BUDGET = 16 << 20;
 
 const chunkBytes = (plte: Uint8Array | null, trns: Uint8Array | null) =>
   (plte === null ? 0 : 12 + plte.length) + (trns === null ? 0 : 12 + trns.length);
@@ -32,7 +34,7 @@ interface Candidate {
 }
 
 /** The smallest PNG we can make of this image. Falls back to the input bytes on any surprise. */
-function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
+function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget: { left: number }): Uint8Array {
   const cands: Candidate[] = [];
   for (const form of formsOf(rgba)) {
     const chunks = chunkBytes(form.plte, form.trns);
@@ -52,17 +54,21 @@ function squeeze(rgba: Uint8Array, width: number, height: number): Uint8Array {
     const bytes = idat.length + chunkBytes(c.plte, c.trns);
     if (best === null || bytes < best.bytes) best = { colourType: c.colourType, plte: c.plte, trns: c.trns, idat, bytes };
   };
-  const top = cands.slice(0, 4);
+  const top = cands.slice(0, 3);
   for (const c of top) {
     for (const opt of FINAL_OPTS) {
       consider(c, new Uint8Array(deflateSync(c.raw, opt)));
     }
   }
-  // Custom optimal-parse deflate: the expensive pass, on the screen winner only.
-  try {
-    consider(top[0], deflateOpt(top[0].raw));
-  } catch {
-    // any defect in the custom encoder must not lose the zlib answer
+  // Custom optimal-parse deflate: the expensive pass, on the screen winner only, while the
+  // deterministic byte budget lasts.
+  if (top[0].raw.length <= deflateBudget.left) {
+    deflateBudget.left -= top[0].raw.length;
+    try {
+      consider(top[0], deflateOpt(top[0].raw, { iterations: 2, maxChain: 1024 }));
+    } catch {
+      // any defect in the custom encoder must not lose the zlib answer
+    }
   }
   const w = best!;
   const chunks: [string, Uint8Array][] = [['IHDR', ihdrOf(width, height, w.colourType)]];
@@ -80,6 +86,7 @@ function pixelsEqual(a: Uint8Array, b: Uint8Array): boolean {
   return true;
 }
 
+const deflateBudget = { left: DEFLATE_BYTE_BUDGET };
 for (const id of readdirSync(I).sort()) {
   const inPath = join(I, id, 'image.png');
   const inBytes = new Uint8Array(readFileSync(inPath));
@@ -92,7 +99,7 @@ for (const id of readdirSync(I).sort()) {
   }
   let out: Uint8Array;
   try {
-    out = squeeze(img.rgba, img.width!, img.height!);
+    out = squeeze(img.rgba, img.width!, img.height!, deflateBudget);
     const read = decodePng(out, { width: img.width!, height: img.height! });
     if (!read.ok || read.rgba === undefined || !pixelsEqual(read.rgba, img.rgba) || out.length >= inBytes.length) {
       out = out.length >= inBytes.length ? inBytes : out;
