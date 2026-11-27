@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { constants, deflateSync } from 'node:zlib';
 import { decodePng, ihdrOf, pngOf } from './png.ts';
 import { filtered, formsOf } from './screen.ts';
-import { deflate as deflateOpt, deflateUnion } from './deflate.ts';
+import { deflate as deflateOpt, deflateUnion, greedyTokens, shallowTokens } from './deflate.ts';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
@@ -41,6 +41,7 @@ const DEFLATE_SMALL_LO = 45;
 const DEFLATE_SMALL_HI = 60;
 const DEFLATE_BYTE_BUDGET = 16 << 20;
 const SCREEN_BYTE_BUDGET = 150 << 20;
+const REEMIT_MAX = 1.25 << 20; // raws small enough for the final fine-grained union re-emit
 
 const chunkBytes = (plte: Uint8Array | null, trns: Uint8Array | null) =>
   (plte === null ? 0 : 12 + plte.length) + (trns === null ? 0 : 12 + trns.length);
@@ -111,9 +112,23 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
   }
   // Extra parse basins only pay where the union DP actually consumes them (same rule as deflate()'s
   // wantUnion gate): high-ratio inputs, where zlib's own parses are competitive tokenizations.
-  if (raw.length / topZ9 >= 12 && raw.length <= 6 << 20) {
-    for (const opt of UNION_OPTS) unionStreams.push(new Uint8Array(deflateSync(raw, opt)));
+  // Small raws also get them for the final fine-grained union re-emit below.
+  let z1Stream: Uint8Array | null = null;
+  if ((raw.length / topZ9 >= 12 || raw.length <= REEMIT_MAX) && raw.length <= 6 << 20) {
+    for (const opt of UNION_OPTS) {
+      const s = new Uint8Array(deflateSync(raw, opt));
+      if (opt.level === 1) z1Stream = s;
+      unionStreams.push(s);
+    }
   }
+  // Our greedy parse is a distinct basin zlib never explores: ~15-350 ms of extra union edges.
+  // Skipped on mid-ratio, mid-size raws where its union contribution measured near zero.
+  const gtok = raw.length <= 6 << 20 && !(ratio >= 20 && ratio < 45 && raw.length > 3 << 20) ? greedyTokens(raw, 64) : null;
+  // A shallow optimal-parse basin adds edges neither zlib nor greedy find; only worth its ~1 s
+  // on the biggest low-ratio raws.
+  const stok = raw.length > 2.5 * (1 << 20) && raw.length <= 6 << 20 && ratio < 25
+    ? shallowTokens(raw, 64, 4)
+    : null;
   // Custom optimal-parse deflate + union edge sets: where zlib left real room (ratio gate), plus
   // small raws outside the measured losing band. The zlib-9 stream seeds the cost model; the union
   // pass relaxes over our pass-1 tokens ∪ zlib basins — our match finder contributes edges zlib
@@ -122,19 +137,33 @@ function squeeze(rgba: Uint8Array, width: number, height: number, deflateBudget:
   if (raw.length <= 6 << 20 && raw.length <= deflateBudget.left) {
     deflateBudget.left -= raw.length;
     try {
-      consider(top, deflateOpt(raw, {
+      const out = deflateOpt(raw, {
         iterations: ratio < 10 ? 3 : 2,
         maxChain: 512,
         coverChain: 128,
-        seedZlib: seedIdat,
+        // Low-ratio inputs: zlib's own parses are weak basins — seeding the cost model from the
+        // cheap level-1 stream (loosest, match-densest) measured better than the z9 seed.
+        seedZlib: ratio < 12 && z1Stream !== null ? z1Stream : seedIdat,
         unionExtra: unionStreams.filter((s) => s !== seedIdat),
-      }));
+        unionToksExtra: gtok !== null ? (stok !== null ? [gtok, stok] : [gtok]) : stok !== null ? [stok] : undefined,
+        // On the big-but-high-ratio raw a shallow first pass is nearly as good and ~40% cheaper.
+        // (Measured: i002-class loses ~150 B, i007-class would regress — windowed by raw size.)
+        shallowFirst: !gated && raw.length > 2 << 20 && raw.length <= 3 << 20 && ratio >= 50,
+      });
+      consider(top, out);
+      // Small raws can afford a final union re-emit at 4 KiB granularity: our own final tokens
+      // re-relaxed against every basin, then block-split fine. Worth several hundred bytes on
+      // low-ratio data (i004-class), small wins elsewhere.
+      if (raw.length <= REEMIT_MAX) {
+        const re = deflateUnion(raw, [out, ...unionStreams.filter((s) => s !== out)], 12, false, gtok !== null ? [gtok] : undefined);
+        if (re !== null) consider(top, re);
+      }
     } catch {
       // any defect in the custom encoder must not lose the zlib answer
     }
   } else if (!gated && ratio >= DEFLATE_RATIO_GATE && raw.length <= 6 << 20) {
     try {
-      const re = deflateUnion(raw, unionStreams, 12, false);
+      const re = deflateUnion(raw, unionStreams, 12, false, gtok !== null ? [gtok] : undefined);
       if (re !== null) consider(top, re);
     } catch {
       // same rule as the custom encoder: a defect must not lose the zlib answer

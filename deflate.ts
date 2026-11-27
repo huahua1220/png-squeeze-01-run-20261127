@@ -311,6 +311,89 @@ export function unionParse(
   }
 }
 
+/** Standalone greedy tokenization returned as a token array — a cheap extra basin for the union
+ *  (no emit machinery, just the tokens). */
+export function greedyTokens(data: Uint8Array, maxChain: number): { tok: Int32Array; count: number } {
+  const n = data.length;
+  const res: ParseResult = {
+    choiceLen: new Uint16Array(n + 1),
+    choiceDist: new Uint16Array(n + 1),
+    dist: new Float64Array(n + 1),
+  };
+  const head = new Int32Array(HSIZE);
+  const prev = new Int32Array(WSIZE);
+  const hashOf = (p: number): number => ((data[p] * 0x9e3779b1) ^ (data[p + 1] * 0x85ebca77) ^ (data[p + 2] * 0xc2b2ae3d)) >>> 0 & (HSIZE - 1);
+  greedyParse(data, head, prev, hashOf, maxChain, res);
+  let count = 0;
+  for (let i = n; i > 0; count++) {
+    const l = res.choiceLen[i];
+    i -= l === 0 ? 1 : l;
+  }
+  const tok = new Int32Array(count * 2);
+  let t = 0;
+  for (let i = n; i > 0; t++) {
+    const l = res.choiceLen[i];
+    tok[t * 2] = l;
+    tok[t * 2 + 1] = res.choiceDist[i];
+    i -= l === 0 ? 1 : l;
+  }
+  for (let a = 0, b = count - 1; a < b; a++, b--) {
+    const t0 = tok[a * 2];
+    const t1 = tok[a * 2 + 1];
+    tok[a * 2] = tok[b * 2];
+    tok[a * 2 + 1] = tok[b * 2 + 1];
+    tok[b * 2] = t0;
+    tok[b * 2 + 1] = t1;
+  }
+  return { tok, count };
+}
+
+/** A shallow DP parse under the default (fixed-tree) cost model — the same tokens a 1-iteration
+ *  deflate(maxChain:64, coverChain:4) would choose, without the emit machinery. An extra union basin. */
+export function shallowTokens(data: Uint8Array, maxChain = 64, coverChain = 4): { tok: Int32Array; count: number } {
+  const n = data.length;
+  const res: ParseResult = {
+    choiceLen: new Uint16Array(n + 1),
+    choiceDist: new Uint16Array(n + 1),
+    dist: new Float64Array(n + 1),
+  };
+  const head = new Int32Array(HSIZE);
+  const prev = new Int32Array(WSIZE);
+  const hashOf = (p: number): number => ((data[p] * 0x9e3779b1) ^ (data[p + 1] * 0x85ebca77) ^ (data[p + 2] * 0xc2b2ae3d)) >>> 0 & (HSIZE - 1);
+  const nseg = Math.max(1, Math.ceil(n / SEG));
+  const segLitCost = new Float64Array(nseg * 256);
+  const segLenCost = new Float64Array(nseg * 259);
+  const segDistCost = new Float64Array(nseg * 30);
+  for (let s = 0; s < nseg; s++) {
+    for (let b = 0; b < 256; b++) segLitCost[s * 256 + b] = fixedLitLen(b);
+    for (let l = 3; l <= 258; l++) segLenCost[s * 259 + l] = fixedLitLen(257 + LSYM[l]) + LEXTRA[LSYM[l]];
+    for (let d = 0; d < 30; d++) segDistCost[s * 30 + d] = 5;
+  }
+  parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, maxChain, 258, 32, coverChain, res);
+  let count = 0;
+  for (let i = n; i > 0; count++) {
+    const l = res.choiceLen[i];
+    i -= l === 0 ? 1 : l;
+  }
+  const tok = new Int32Array(count * 2);
+  let t = 0;
+  for (let i = n; i > 0; t++) {
+    const l = res.choiceLen[i];
+    tok[t * 2] = l;
+    tok[t * 2 + 1] = res.choiceDist[i];
+    i -= l === 0 ? 1 : l;
+  }
+  for (let a = 0, b = count - 1; a < b; a++, b--) {
+    const t0 = tok[a * 2];
+    const t1 = tok[a * 2 + 1];
+    tok[a * 2] = tok[b * 2];
+    tok[a * 2 + 1] = tok[b * 2 + 1];
+    tok[b * 2] = t0;
+    tok[b * 2 + 1] = t1;
+  }
+  return { tok, count };
+}
+
 /** Greedy longest-match tokenization written into `res` (used to seed the cost model from a different basin). */
 export function greedyParse(
   data: Uint8Array,
@@ -706,7 +789,7 @@ function emitParsed(data: Uint8Array, tok: Int32Array, count: number, segBits: n
  * locally-seeded cost model. The union can only gain vs any single parse under that model, while
  * skipping match search entirely — much cheaper than deflate(). The first stream seeds the model.
  */
-export function deflateUnion(data: Uint8Array, streams: Uint8Array[], segBits: number = 12, refine = true, augment = false): Uint8Array | null {
+export function deflateUnion(data: Uint8Array, streams: Uint8Array[], segBits: number = 12, refine = true, augment = false, extraToks?: { tok: Int32Array; count: number }[]): Uint8Array | null {
   const n = data.length;
   const toks: { tok: Int32Array; count: number }[] = [];
   let seedLit: Uint32Array | null = null;
@@ -720,6 +803,7 @@ export function deflateUnion(data: Uint8Array, streams: Uint8Array[], segBits: n
     }
     toks.push({ tok: st.tok, count: st.count });
   }
+  if (extraToks !== undefined) toks.push(...extraToks);
   if (toks.length === 0 || seedLit === null || seedDist === null) return null;
   if (toks.length === 1) return emitParsed(data, toks[0].tok, toks[0].count, segBits);
 
@@ -1071,7 +1155,7 @@ function entropyCost(litFreq: Uint32Array, distFreq: Uint32Array, litN: number, 
  * Compress `data` into a zlib stream. `iterations` DP passes refine the Huffman cost model;
  * the final token stream is block-split at SEG-byte granularity and each block gets its own trees.
  */
-export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean; greedyFirst?: boolean; seedZlib?: Uint8Array; unionExtra?: Uint8Array[]; shallowFirst?: boolean } = {}): Uint8Array {
+export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean; greedyFirst?: boolean; seedZlib?: Uint8Array; unionExtra?: Uint8Array[]; unionToksExtra?: { tok: Int32Array; count: number }[]; shallowFirst?: boolean; forceUnion?: boolean } = {}): Uint8Array {
   const n = data.length;
   const iterations = opts.iterations ?? 3;
   const maxChain = opts.maxChain ?? 2048;
@@ -1086,7 +1170,7 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
   // streams' edges instead of a fresh match search: cheaper, and admits matches our search misses.
   // The union pass only helps where zlib's own parse is a competitive basin (highly compressible
   // data); at low ratios zlib's token choices are bad enough to pollute the edge set.
-  const wantUnion = iterations > 1 && (opts.seedZlib === undefined || n / opts.seedZlib.length >= 12);
+  const wantUnion = iterations > 1 && (opts.forceUnion === true || opts.seedZlib === undefined || n / opts.seedZlib.length >= 12);
   const seed = opts.seedZlib !== undefined ? zlibSeedStats(opts.seedZlib, n, wantUnion) : null;
   const unionToks: { tok: Int32Array; count: number }[] = [];
   if (wantUnion) {
@@ -1097,6 +1181,7 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
         if (st !== null && st.tok !== undefined && st.count !== undefined) unionToks.push({ tok: st.tok, count: st.count });
       }
     }
+    if (opts.unionToksExtra !== undefined) unionToks.push(...opts.unionToksExtra);
   }
   // Small raws are cheap enough for the fine edge ladder; big ones take the coarse one.
   const lad = n <= 1 << 20 ? LAD_FINE : LAD_COARSE;
