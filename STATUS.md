@@ -1,7 +1,17 @@
 # png-squeeze-01 — status
 
-Result: **727,418** on the practice instance (official `grade-local`, docker, two executions,
-L1 regrade byte-for-byte). Target ≥600,000. Run time ≈33 s of the 60 s budget.
+Result: **724,255** on the practice instance (official `grade-local`, docker, twice, both
+byte-for-byte identical, no `wall_budget_over_half` flag). Run time ≈22 s of the 60 s budget.
+
+History: 727,418 @ ~33 s (commit d457da4) → server REJECTED the entry on a grade-run timeout
+(final instance set is larger). Cut to a deterministic ~2/3-speed build, −3,163 pts (−0.4%).
+
+Speed work (all deterministic, never wall-clock):
+- `deflateOpt` capped by a global raw-byte budget (16 MiB across instances); over-budget
+  instances fall back to the zlib answer deterministically.
+- `deflateOpt` runs `iterations:2, maxChain:1024`; iteration 1 is a cheap shallow seed parse
+  (chain 64, covered-depth 4) since it only feeds the cost model.
+- z9 finals dropped the never-winning Z_RLE pass and use top-3 candidates.
 
 ## Pipeline (repo/, `node main.ts`)
 
