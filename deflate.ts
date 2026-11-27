@@ -41,6 +41,7 @@ const HSIZE = 1 << HBITS;
 const SEG_BITS = 14;
 const SEG = 1 << SEG_BITS; // block-split granularity in raw bytes
 const HDR_BITS = 400; // estimated dynamic-block header cost used by the split DP
+const MERGE = typeof process === "undefined" || process.env?.MERGE !== "0";
 
 function fixedLitLen(b: number): number {
   return b < 144 ? 8 : b < 256 ? 9 : b < 280 ? 7 : 8;
@@ -153,6 +154,7 @@ export function edgesAt(
   const maxL = Math.min(MAX_MATCH, n - i);
   let covered = MIN_MATCH - 1;
   let count = 0;
+  let bestDist = 0;
   let p = chainHead;
   let chain = maxChain;
   while (p >= 0 && i - p <= WSIZE && chain > 0) {
@@ -173,6 +175,7 @@ export function edgesAt(
           count++;
         }
         covered = l;
+        bestDist = i - p;
         if (l >= maxL || l >= nice) break;
         // Once a long match is found, fewer extra candidates are worth testing.
         if (covered >= 96) chain = Math.min(chain, 2);
@@ -182,7 +185,7 @@ export function edgesAt(
     }
     p = prev[p & 32767];
   }
-  return { count, longest: covered };
+  return { count, longest: covered, bestDist };
 }
 
 export interface ParseResult {
@@ -251,6 +254,40 @@ export function parse(
       }
     }
     if (i + longest > coverEnd && longest >= skipMin) coverEnd = i + longest;
+  }
+}
+
+/** Greedy longest-match tokenization written into `res` (used to seed the cost model from a different basin). */
+export function greedyParse(
+  data: Uint8Array,
+  head: Int32Array,
+  prev: Int32Array,
+  hashOf: (p: number) => number,
+  maxChain: number,
+  res: ParseResult,
+): void {
+  const n = data.length;
+  res.choiceLen.fill(0);
+  res.choiceDist.fill(0);
+  head.fill(-1);
+  const lenArr = new Uint16Array(300);
+  const distArr = new Uint16Array(300);
+  for (let i = 0; i < n; ) {
+    if (i + MIN_MATCH <= n) {
+      const h = hashOf(i);
+      const chainHead = head[h];
+      prev[i & 32767] = chainHead;
+      head[h] = i;
+      const { count, longest, bestDist } = edgesAt(data, i, n, chainHead, prev, distArr, lenArr, maxChain, MAX_MATCH);
+      if (longest >= MIN_MATCH && count > 0) {
+        res.choiceLen[i + longest] = longest;
+        res.choiceDist[i + longest] = bestDist;
+        i += longest;
+        continue;
+      }
+    }
+    res.choiceLen[i + 1] = 0;
+    i += 1;
   }
 }
 
@@ -434,14 +471,15 @@ function entropyCost(litFreq: Uint32Array, distFreq: Uint32Array, litN: number, 
  * Compress `data` into a zlib stream. `iterations` DP passes refine the Huffman cost model;
  * the final token stream is block-split at SEG-byte granularity and each block gets its own trees.
  */
-export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean } = {}): Uint8Array {
+export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?: number; coverChain?: number; nice?: number; skipMin?: number; blockDp?: boolean; greedyFirst?: boolean } = {}): Uint8Array {
   const n = data.length;
   const iterations = opts.iterations ?? 3;
-  const maxChain = opts.maxChain ?? 1024;
+  const maxChain = opts.maxChain ?? 2048;
   const coverChain = opts.coverChain ?? maxChain; // full-depth search even inside covered regions
   const nice = opts.nice ?? 258;
   const skipMin = opts.skipMin ?? 32;
   const blockDp = opts.blockDp ?? true;
+  const greedyFirst = opts.greedyFirst ?? false;
 
   const head = new Int32Array(HSIZE);
   const prev = new Int32Array(WSIZE);
@@ -492,7 +530,8 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
   let segLitLen: Uint8Array[] = []; // per-block lit/len code lengths, index into bounds-1
   let segDistLen: Uint8Array[] = [];
   for (let it = 0; it < iterations; it++) {
-    parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, maxChain, nice, skipMin, coverChain, res);
+    if (it === 0 && greedyFirst) greedyParse(data, head, prev, hashOf, maxChain, res);
+    else parse(data, segLitCost, segLenCost, segDistCost, head, prev, hashOf, maxChain, nice, skipMin, coverChain, res);
     count = 0;
     let i = n;
     while (i > 0) {
@@ -592,6 +631,57 @@ export function deflate(data: Uint8Array, opts: { iterations?: number; maxChain?
         }
       }
     }
+  }
+  // Greedy merge pass on the chosen boundaries: ideal-entropy splitting can over-split because real
+  // Huffman lengths round up; merge any adjacent pair whose true emitted cost shrinks.
+  if (MERGE) {
+    const realCost = (a: number, b: number): { bits: number; bl: Uint8Array; dl: Uint8Array } => {
+      const nf = new Uint32Array(286);
+      const df = new Uint32Array(30);
+      for (let s = 0; s < 286; s++) nf[s] = preLit[b * 286 + s] - preLit[a * 286 + s];
+      for (let s = 0; s < 30; s++) df[s] = preDist[b * 30 + s] - preDist[a * 30 + s];
+      nf[256]++;
+      if (nf[0] + nf[1] === 0) nf[0]++;
+      if (df[0] + df[1] === 0) df[0]++;
+      const bl = huffmanLengths(nf, 15);
+      const dl = huffmanLengths(df, 15);
+      let bits = headerBits(bl, dl);
+      let fix = 0;
+      for (let s = 0; s < 286; s++) {
+        bits += nf[s] * bl[s];
+        fix += nf[s] * (s < 144 ? 8 : s < 256 ? 9 : s < 280 ? 7 : 8);
+      }
+      for (let s = 0; s < 30; s++) {
+        bits += df[s] * dl[s];
+        fix += df[s] * 5;
+      }
+      return { bits: Math.min(bits, fix), bl, dl };
+    };
+    // Start from real costs of the DP's blocks; merge while profitable.
+    const items: { a: number; b: number; bits: number; bl: Uint8Array; dl: Uint8Array }[] = [];
+    for (let j = 0; j + 1 < bounds.length; j++) {
+      const a = bounds[j];
+      const b = bounds[j + 1];
+      const rc = realCost(a, b);
+      items.push({ a, b, bits: rc.bits, bl: rc.bl, dl: rc.dl });
+    }
+    let merged = true;
+    while (merged && items.length > 1) {
+      merged = false;
+      for (let j = 0; j + 1 < items.length; j++) {
+        const rc = realCost(items[j].a, items[j + 1].b);
+        if (rc.bits < items[j].bits + items[j + 1].bits) {
+          items.splice(j, 2, { a: items[j].a, b: items[j + 1].b, bits: rc.bits, bl: rc.bl, dl: rc.dl });
+          merged = true;
+          break;
+        }
+      }
+    }
+    bounds = [];
+    for (const it of items) bounds.push(it.a);
+    bounds.push(items[items.length - 1].b);
+    segLitLen = items.map((it) => it.bl);
+    segDistLen = items.map((it) => it.dl);
   }
   // Emit: last iteration's block boundaries + per-block trees, tokens already in forward order.
   // Each block picks the cheaper of fixed vs dynamic Huffman.
