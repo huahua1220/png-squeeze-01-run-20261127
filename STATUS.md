@@ -1,22 +1,23 @@
 # png-squeeze-01 — status
 
-Result: **748,683** on the practice instance (official `grade-local`, docker, twice, both
-byte-for-byte identical, no `wall_budget_over_half` flag). Run time ≈11.9 s of the 60 s budget,
-peak RSS ≈474 MB of the 1 GB sandbox cap.
+Result: **751,377** on the practice instance (official `grade-local`, docker, twice, both
+byte-for-byte identical, no `wall_budget_over_half` flag). Run time ≈12 s of the 60 s budget,
+peak RSS ≈377 MB of the 1 GB sandbox cap.
 
 History: 727,418 @33s → timeout → 724,255 @22s → timeout → 720,822 @12s → graded (rank 332)
-→ 725,345 @12s → 733,372 @12s → 745,465 @12s → this build: **+3,218 at the same speed**.
+→ 725,345 @12s → 733,372 @12s → 745,465 @12s → 748,683 @12s → this build: **+2,694**.
 
-Round 6: the union now includes **our own parse's edges** on every instance — high-ratio
-instances upgraded from stream-only `deflateUnion` to full `deflate` (pass-1 match search →
-pass-2 unionParse over pass-1 ∪ zlib basins): i002 −1.3kB, i007 −0.7kB, i005 −0.1kB.
-Funded by: CSR edge dedup, `brute` skipped on near-incompressible data (z6/raw < 2%),
-native Buffer.compare verification. Deflate byte budget 16 MiB; overflow falls back to
-`deflateUnion`.
+Round 7 — per-instance basin strategy + final fine-grained re-emit:
 
-Round-6 bug found+fixed: Int32Array(2n+4) scratch per tokenized stream pinned ~350 MB on
-big raws → exit-137 OOM in the docker regrade. Now sliced to `2*count` and union token
-lists released right after CSR fill.
+- `greedyTokens()` / `shallowTokens()`: our greedy and shallow-DP parses exported as
+  token-only union basins (no emit machinery) — edges zlib never tries. Greedy basin on
+  almost every instance (~15–350 ms); shallow basin on i006-class raws only.
+- **Final 4 KiB union re-emit** for raws ≤ 1.25 MiB: `deflateUnion([ownOut, ...all basins])`
+  re-relaxes our final tokens against every stream, then block-splits fine — i004 −1.1kB.
+- **Level-1 seed for low-ratio inputs**: z9's tight stats made a poor cost-model seed at
+  ratio < 12; the loosest stream seeds better (i004). RLE-9 as seed is a disaster — do not.
+- i002-class (big, ratio ≥ 50) gets a shallow first pass; the mid-ratio mid-size band skips
+  the greedy basin where it measured ~0 B.
 
 ## The winning idea this round: union-of-parses DP
 
@@ -60,13 +61,13 @@ bytes on any surprise. No wall-clock gating anywhere.
 
 | inst | z9 best | final | how |
 |------|---------|-------|-----|
-| i001 | 12,358 | 11,579 | optparse+union |
-| i002 | 52,216 | 48,597 | optparse+union |
+| i001 | 12,358 | 11,514 | optparse+union+g+4k emit |
+| i002 | 52,216 | 48,394 | optparse+union+g (shallow p1) |
 | i003 | 107,302 | 96,962 | optparse+union |
-| i004 | 106,072 | 98,662 | optparse (union bad basin) |
-| i005 | 16,423 | 15,699 | optparse+union |
+| i004 | 106,072 | 97,542 | optparse(z1 seed)+4k union emit |
+| i005 | 16,423 | 15,582 | optparse+union+g+4k emit |
 | i006 | 178,549 | 164,563 | optparse+union |
-| i007 | 60,833 | 57,714 | optparse+union |
+| i007 | 60,833 | 57,623 | optparse+union+g |
 | i008 | 24,810 | 23,060 | optparse+union |
 
 ## Known headroom
